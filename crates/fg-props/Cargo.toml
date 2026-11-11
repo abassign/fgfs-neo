@@ -1,0 +1,12 @@
+[package]
+name = "fg-props"
+description = "Albero delle proprietà di FlightGear (porting semantico di SGPropertyNode) per il renderer Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+roxmltree.workspace = true
+log.workspace = true

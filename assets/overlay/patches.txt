@@ -1,0 +1,30 @@
+# Corrections to the aircraft's **scripts**, applied when they are loaded.
+#
+# The aircraft data is FlightGear's source of truth and is never modified here:
+# an entry in this file is a documented overlay on the copy the renderer reads,
+# so the aircraft keeps working in FG as it is, and the renderer does not hide a
+# data problem behind a silent special case (each applied patch is logged).
+#
+# Format (one rule per line, fields separated by '|', trimmed, no escaping):
+#
+#   <aircraft folder>|<path inside the folder>|<text to find>|<replacement>
+#
+# Lines starting with '#' and empty lines are ignored. `find` and `replace` must
+# not contain '|'. A rule that matches nothing is inert: it is not an error, but
+# `scripts/smoke.sh` runs with the G91 and the log will show when one bites.
+
+# Empty: no aircraft needs a patch right now.
+#
+# The G91 engine start used to be patched here. It reads
+# `fdm/jsbsim/propulsion/engine[0]/n1|n2`, and `JSBSim --catalog` (and
+# `SGPropertyNode::getPath()`) prints the *first* indexed child **without** its
+# index, so `propulsion/engine[0]/n1` appears in the catalog as
+# `propulsion/engine/n1`. That was read as "the model has no `engine[0]`", and
+# the script was patched onto the unindexed spelling.
+#
+# The elision is a printing rule, not the tree: `propulsion/engine[0]/n1` is the
+# property (`FGEngine` binds `CreateIndexedPropertyName("propulsion/engine",
+# EngineNumber)`), the unindexed spelling resolves to the same node, and the
+# G91's `<engine>` list has one turbine (index 0) plus four JATO rockets
+# (1..4). So the aircraft's own read is correct and needs no patch; what was
+# missing was the renderer publishing the property at all (C155).

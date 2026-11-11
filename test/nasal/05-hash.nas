@@ -1,0 +1,13 @@
+var h = { a: 1, "b": 2, c: 3 };
+h.d = 4;
+h["e"] = 5;
+print(size(h), "|", h.a, "|", h["b"], "|", h.d, "|", h.e, "\n");
+print(size(keys(h)), "|", contains(h, "a"), "|", contains(h, "zz"), "\n");
+delete(h, "a");
+print(size(h), "|", h.a, "\n");
+var vuoto = {};
+print(size(vuoto), "|", vuoto["manca"], "\n");
+var p = { parents: [ { base: 7 } ], x: 1 };
+print(p.x, "|", p.base, "\n");
+var m = { val: 3, get: func() { return me.val; } };
+print(m.get(), "\n");

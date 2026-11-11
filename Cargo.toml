@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fgviewer",
+    "crates/fg-scene",
+    "crates/fg-assets",
+    "crates/fg-render",
+    "crates/fg-sim",
+    "crates/fg-launcher",
+    "crates/fg-nasal",
+    "crates/fg-props",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-2.0-or-later"
+authors = ["FGFS new/ contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+log = "0.4"
+libc = "0.2"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+wgpu = "30"
+pollster = "0.4"
+roxmltree = "0.21"
+earcutr = "0.5"
+ureq = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winit = "0.30"

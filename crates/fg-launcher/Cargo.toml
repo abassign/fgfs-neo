@@ -1,0 +1,21 @@
+[package]
+name = "fg-launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "fg-launcher"
+path = "src/main.rs"
+
+[dependencies]
+fg-assets = { path = "../fg-assets" }
+fg-props = { path = "../fg-props" }
+fg-sim = { path = "../fg-sim" }
+anyhow.workspace = true
+clap.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,13 @@
+# Scripts of an aircraft that the renderer does **not** load, because the same
+# function is implemented in Rust. Same reasons as `patches.txt`: the aircraft
+# stays FG's source of truth, and what we replace must be visible.
+#
+#   <aircraft folder>|<path inside the folder>
+#
+# Every skipped file is logged. A rule that matches nothing is inert.
+
+# `ab-camera`: the aircraft's camera automation (a Nasal timer-driven state
+# machine that moves `/sim/current-view/*`). The renderer has its own port
+# (`crates/fgviewer/src/ab_camera.rs`, same properties, same phases) driven by its
+# own clock, so running both would fight over the camera.
+G91-R1B_HD|Nasal/AB-camera/ab-camera.nas

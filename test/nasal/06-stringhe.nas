@@ -1,0 +1,12 @@
+var s = "FlightGear 2026";
+print(size(s), "|", substr(s, 0, 5), "|", substr(s, 11), "\n");
+print(left(s, 6), "|", right(s, 4), "|", substr(s, -4), "\n");
+print(find("Gear", s), "|", find("nope", s), "\n");
+print(split(" ", s)[0], "|", split(" ", s)[1], "\n");
+print(split("", "abc")[1], "\n");
+print(streq(s, s), "|", cmp("a", "b"), "|", cmp("b", "a"), "|", cmp("a", "a"), "\n");
+print(chr(65), "\n");
+print(s[0], "\n");
+print(sprintf("%s-%03d-%0.2f", "id", 7, 1.23456), "\n");
+print(sprintf("%5s|%-5s|%x|%o", "ab", "cd", 255, 8), "\n");
+print("a" ~ nil, "\n");
