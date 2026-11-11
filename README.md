@@ -30,6 +30,10 @@ cargo run --release -- \
 
 # terreno: tile BTG -> OBJ (decode_binobj) -> PNG
 ./scripts/terrain.sh ~/.fgfs/TerraSync/Terrain/e010n40/e011n47/LOWI.btg.gz /tmp/lowi.png
+
+# una valle intera: 3x3 tile attorno a quello indicato (+ il tile aeroporto).
+# `--obj` è ripetibile: ognuno porta la sua origine `# gbs` (C156).
+./scripts/terrain-block.sh ~/.fgfs/TerraSync/Terrain/e010n40/e011n47/3138129.btg.gz
 ```
 
 Output tipico (7900 XTX, Vulkan RADV):

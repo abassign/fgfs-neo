@@ -38,8 +38,13 @@ struct Args {
     aircraft_root: Option<PathBuf>,
 
     /// OBJ produced by `decode_binobj` (FG scenery tile).
-    #[arg(long, value_name = "FILE")]
-    obj: Option<PathBuf>,
+    ///
+    /// Repeat the flag to compose **several** adjacent tiles into one scene
+    /// (a valley does not fit in one 1/8-degree tile). Each OBJ carries its own
+    /// `# gbs` ECEF origin; the first one is the reference frame and the others
+    /// are placed relative to it.
+    #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
+    obj: Vec<PathBuf>,
 
     /// FG data root, to resolve terrain materials/textures (default: FG_ROOT
     /// or ../install/flightgear/fgdata).
@@ -366,7 +371,7 @@ fn main() -> anyhow::Result<()> {
     // before loading the material library.
     let tile_origin = args
         .obj
-        .as_ref()
+        .first()
         .and_then(|p| fg_assets::obj::origin_of_file(p));
     let materials = match &fgdata {
         Some(dir) => {
@@ -394,11 +399,21 @@ fn main() -> anyhow::Result<()> {
     };
     let mut terrain_scene = Scene::new();
     let mut origin = None;
-    if let Some(obj) = &args.obj {
-        let terrain = fg_assets::load_obj_with_materials(obj, materials.as_ref())
-            .with_context(|| format!("caricamento {}", obj.display()))?;
-        origin = terrain.origin_ecef;
-        terrain_scene.merge(terrain);
+    if !args.obj.is_empty() {
+        // One tile for a runway shot, a 3x3 block for a valley: they are placed
+        // in the first tile's frame by their own `# gbs` origins (`load_tiles`).
+        terrain_scene = fg_assets::load_tiles(&args.obj, materials.as_ref())
+            .with_context(|| format!("caricamento di {} tile", args.obj.len()))?;
+        origin = terrain_scene.origin_ecef;
+        if args.obj.len() > 1 {
+            log::info!(
+                "terreno: {} tile composti, {} mesh, {} triangoli (riferimento: {})",
+                args.obj.len(),
+                terrain_scene.meshes.len(),
+                terrain_scene.triangle_count(),
+                args.obj[0].display()
+            );
+        }
     }
 
     // F2: one property-tree snapshot from FG (state + animations).
