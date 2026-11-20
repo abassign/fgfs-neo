@@ -235,15 +235,223 @@ then chased a property the model never wanted. Eight more
 (`propulsion/engine[1..4]/n1|n2`) are our `engine_count` over-request: the G91 has
 one turbine and four **JATO rockets**, which have no spool.
 
-Fix (not a workaround): `fg_sim::jsbsim::keep_declared` filters the list against
-`declared_properties` before it becomes an `<output>`. Result on the first try,
-2026-11-20:
+First fix, 2026-11-20: `fg_sim::jsbsim::keep_declared` filtered the list against
+`declared_properties` before it became an `<output>` (the G91 then started on the
+first try: `517 properties asked; 382 are declared; 362 props on 5513`).
+
+### 2026-11-20 (later): that filter was too wide, and it stopped the engine start
+
+`keep_declared` answers "does the **model XML** declare it?", which is not "does
+JSBSim have it". JSBSim also **computes** properties the aircraft never declares,
+and the G91's start machine reads them:
 
 ```
-FDM: 517 properties asked; 382 are declared by the model, 135 are script-owned
-FDM: 1 CSV stream(s), fastest 128 Hz: 362 props on 5513
-FDM t= 1.0s lat=47.258835 lon=11.330978 alt=584.6 m agl=1.5 m gear=1.00
+engine_starter.nas:700  Runtime error: nil used in numeric context   (the timer callback)
+   reads fdm/jsbsim/propulsion/engine[0]/n1|n2, missing from the tree
 ```
+
+Measured with a throwaway JSBSim run (same model, ports shifted, the candidates
+injected into one `<output>`): `propulsion/engine[0]/n1|n2`, `gear/wow`,
+`position/h-sl-ft`, `inertia/weight-lbs`, `fcs/pitch-deg` **are** FDM properties
+and are **not** declared; `propulsion/engine[1..4]/n1` (the JATO rockets) do not
+exist. The same run showed the other half of the story: an `<output>` name JSBSim
+cannot resolve is **not** fatal — it prints `No property by the name … has been
+defined. This property will not be logged` and drops the column (`FGNetFDM`/`FGPropertyValue` reads are the fatal
+ones), and `fg_sim::jsbsim::stream::align_labels` (JS-04) already realigns what
+arrives by label.
+
+Fix (C158): the only paths kept out of the `<output>` list are the nodes the
+aircraft's **scripts create themselves** (`props.globals.initNode("fdm/jsbsim/…")`,
+184 of them on the G91) plus `/gui/…`. Everything else is asked of the FDM and
+JSBSim drops what it does not have; the seed loop ignores the names we asked to
+stream (`without_our_outputs`), so it stops learning its own requests.
+
+```
+FDM: 516 properties asked (57 of them created by the scripts)
+FDM: 1 CSV stream(s), fastest 256 Hz: 432 props on 5513
+```
+
+Two fragments of Nasal concatenation (`"systems/gauges/PHI/convergency/route-" ~ i`,
+`"…/radio/com1/chann/data["`) had to be rejected by the scanner: JSBSim parses an
+`<output>` name with its own node-path reader and **throws** on an unterminated
+index — `FATAL ERROR: JSBSim terminated with an unknown exception` at load, which
+is how this was found.
+
+Result, measured on the G91 at LOWI (2026-11-20), the aircraft's own start
+procedure driven from its dialog (`Dialogs/G91-Engine.xml` → *Engine auto start*,
+`/api/dialog/invoke` on the live viewer):
+
+| t | `autostart-message` | n1 | n2 | thrust |
+|---|---|---|---|---|
+| 0 s | `#2 -> set electric primary panel` | 0 | 0 | 0 |
+| 30 s | `#9 -> push ignition` | 6.1 | — | — |
+| 55 s | `#11 -> stop fuel booster` | 40 | 45 | 178 lb |
+
+The engine *runs*: the phases walk from 0 to 12 with the timer (0.1 s) the
+aircraft arms from its own `setlistener`. It stopped there because phase 12 waits
+for the inverters (`inv-primary/V`, `inv-secondary/V` > 100), which is how the
+next two bugs came out.
+
+### 2026-11-20 (third pass): the commands on a published node were dropped
+
+Phase 12 closes two switches (`bus[2]/primary-inverter/sw`,
+`bus[1]/secondary-inverter/sw`) with `setprop("/fdm/jsbsim/…")`. Those paths
+**are declared by the model**, so the FDM streams them as telemetry — and the
+Nasal→FDM bridge skipped exactly the paths the FDM publishes ("it would be a
+rimbalzo"). The write went nowhere, the stream immediately put back `0`, and the
+inverter voltage could not move.
+
+Fix (C159): the bridge asks which paths the aircraft's scripts **write**
+(`fdm_paths::nasal_fdm_written`, 272 on the G91) and lets those through even when
+they are published (`forwarded_writes`); the rimbalzo rule stays for everything
+else.
+
+With that, the switch reached JSBSim — and the voltage *still* stayed 0, because
+of a second, worse bug: `nasal_fdm_reads` scanned the bare `fdm/jsbsim/` literal,
+so it collected reads **and** commands, and then truncated the list at **256**.
+The tail was cut, and `systems/electric/inv-primary/V` was in the tail: the value
+the procedure was waiting for was never streamed. Now the scan takes
+`getprop("fdm/jsbsim/…")` and `getNode("fdm/jsbsim/…")` only (512 each), and the
+commands are a separate list — 429 properties measured, against 362 before.
+
+The stale rate-class cache hid it for one run (`covers()` compares the *whole*
+list, so a changed list re-learns; the old cache had exactly the same length).
+
+Result (same procedure, same place, 2026-11-20):
+
+```
+ 35s  #11 -> set left starter panel          n1 40
+ 40s  #12 -> set electric - secondary        invP 76.5  ->  invS 28.2
+ 45s  #13 -> set electric - secondary        invP 111.8 ->  invS 107.9
+ 50s  #135 -> Close the canopy
+ 60s  #15 -> waiting for canopy closed
+ 65s  #100 -> terminate the start procedure
+```
+
+End state, read from the live tree: `autostart-activate = 0`,
+`autostart-activate-stop = 1`, `autostart-status-is-ok = 1` (the aircraft's own
+check: n1/n2 ≥ 0.38), canopy `position = 0` (closed), engine at n1 40 / n2 45 and
+178 lb of thrust. **The engine start now runs end to end.**
+
+### 2026-11-20 (fourth pass): a `setprop` is one event, and the camera port is gone
+
+Two leftovers, both in the Nasal engine rather than in the aircraft.
+
+**1. `/engines/engine[i]/*` was never written.** FG's glue copies the engine state
+onto that group after every step (`FGJSBsim::Run()`) — the aircraft reads it
+*there*. Our mirror only wrote the FDM's own `/engines/…` node (the workaround
+for absolute paths inside a model, JS-05) and never the tree, so the group stayed
+empty and the ORPHEUS spool-up table and the engine gauges read `nil`. Now one
+value does both (`jsbsim::mirror::engine_mirror_value`, one scaling for both
+sides): `/engines/engine[0]/n1 = 40`, `n2 = 45`, `thrust_lb = 177.712`,
+`fuel-flow_pph = 607.5` (0.1688 pps × 3600), same numbers as
+`/fdm/jsbsim/propulsion/engine[0]/…`.
+
+**2. A write made by a timer never woke a listener** (C160). That is why the G91's
+own camera automation (`Nasal/AB-camera/ab-camera.nas`) stood still: the
+engine-start timer writes `…/to/set-position`, the script has a `setlistener` on
+it, and the notification was thrown away. The cause was the command bookkeeping:
+`take_written`/`discard_pending_changes` drained the tree's change queue to build
+the list of commands for the FDM, and the change — which is also the listener's
+event — was gone before `tick` could queue it. In FG a `setprop` is **one** event:
+the value is a command *and* the listeners fire.
+
+Fix: `FgNasalHost::notify` keeps the changes that were already recorded as
+commands and hands them to the next `tick`. Test:
+`a_write_from_a_timer_wakes_the_listener`.
+
+With that, `fgviewer/src/ab_camera.rs` — a Rust port of that script, ~470 lines
+plus its own state machine — was **deleted**: it was a per-aircraft shortcut that
+*also* starved the script (it consumed `to/set-position` first, so the Nasal
+listener never saw a request and every `cameraPlay` tick failed on
+`start_wait_time`). The aircraft's own script now drives the camera, exactly as
+in FG:
+
+| t | `to/status` | `field-of-view` | `autostart-message` |
+|---|---|---|---|
+| 0 s | 3 | 24.26 | `#7 -> set throttle` |
+| 20 s | 3 | 38.3 | `#10 -> set electric` |
+| 45 s | 3 | 56.5 | `#13 -> Close the canopy` |
+| 55 s | 3 | 93.0 | `#15 -> waiting for canopy closed` |
+| 60 s | 0 | 93.0 | `#100 -> terminate the start procedure` |
+
+The renderer only reads `/sim/current-view/{field-of-view,heading-offset-deg,
+pitch-offset-deg,x,y,z-offset-m}`, which is FG's own view contract
+(`fg_assets::views::view_adjust`).
+
+### 2026-11-20 (fifth pass): the four `nil` callbacks, one by one (C161)
+
+With the engine starting, the log still had four warnings, all the same shape:
+`Runtime error: nil used in numeric context` in an aircraft callback. None of
+them was one bug — each was a place where FG hands the script a value we did not.
+
+| script | what it read | why it was `nil` |
+|---|---|---|
+| `Nasal/Ambient/ambient_data.nas` | `orientation/heading-deg`, `…/pitch-deg` | FG publishes its own state group (`/orientation/*`, `/position/*`, `/velocities/*`) after every step; a stand-alone JSBSim only sends the state packet, so the group existed for the **FG transport only** (`NetFdm::props`) |
+| `Nasal/Gauges/accelerometer.nas` | `…/accelerometer/max` | `initNode` did not set a value on a node that **existed without one**; FG's `props.nas` does (`if(prop.getType() != "NONE") …`) |
+| `Models/…/PHI/phi.nas` | `systems/autopilot/gui/phi-heading-button-on-off` | the model **declares** it, but `/gui/` declarations were skipped (C152's rule) so it did not exist before the *initial* listeners |
+| `Models/…/StandIlluminator.nas` | `geo.elevation()` → `geodinfo()` | `geodinfo` is an FG **global** (`NasalPositioned.cxx`); we did not register it |
+
+Fixes:
+
+1. `SimState::fg_props` (fg-sim): the state, with FG's names, published by the
+   loop on every state packet — the FG half of `FGJSBsim::Run()`. `SCRIPT_ROOTS`
+   now carries `/orientation`, `/position`, `/velocities`, `/accelerations`.
+2. `FgNasalHost`'s `Node.initNode` follows `props.nas`: a typeless existing node
+   takes the value, `force` clears first, the default is 0.
+3. `declarations::fg_state` seeds the same group **before** the aircraft's scripts
+   (the order of `fg_init.cxx`, the same reason as C157). `accelerometer.nas` does
+   `setprop(max, getprop("accelerations/pilot-gdamped"))` on its first listener
+   run: with `nil` that is `clearValue()` — the node was *erased* right after
+   `initNode` had created it.
+4. `declared_properties` no longer skips `…/gui/…`: every declaration is numeric
+   (`declared_property` returns `f64`), a script's **string** state is never
+   declared, so C152's coercion cannot happen — and the model's own flags are
+   read at load. The stream filter dropped its `/gui/` blanket rule for the same
+   reason (the script's copy still wins in the overlay).
+5. `geodinfo` is a registered global; with no terrain query behind the Nasal host
+   it answers **nil**, which is FG's own answer before the tile is loaded
+   (`get_elevation_m` false). Open: a terrain **port** to answer for real — the
+   only caller we ship (`StandIlluminator.addAIObject`) takes its nil branch and
+   therefore creates no AI object, which we do not render anyway.
+
+Measured after the five fixes (same run, G91 at LOWI): the engine start completes
+(`#100 -> terminate the start procedure`), `/engines/engine[0]/n1 = 40`,
+`thrust_lb = 177.712`, `/orientation/heading-deg = 79.999`,
+`sim/G91/gauge/accelerometer/max = 1`; the log has **one** warning left,
+`StandIlluminator.nas:395: non-scalar in string context (nil)`, from the
+`me.pathId ~ "…"` of an illuminator object whose `init` never ran — next item.
+
+### 2026-11-20 (sixth pass): the cockpit's `<condition>`s compared wrong (C165)
+
+Symptom: after the other fixes, whole instrument groups of the central console
+were **not loaded** — the J8 among them, and its neighbours. The gates are in the
+aircraft's data, one per group:
+
+```xml
+<condition><equals>
+  <property>sim/G91/liveries/active/advanced_gauges</property>
+  <value>0</value>
+</equals></condition>
+```
+
+`advanced_gauges` is an **int** (the model declares it `type="int"`, and since
+C163 a write keeps the node's type), `<value>0</value>` parses as a **float**, and
+our `eval` compared the two typed values with Rust's `PartialEq`:
+`Int(0) != Float(0.0)`. Both variants of every group were therefore false and the
+parts were never loaded — "the instruments are missing", not "hidden".
+
+Fix: `anim::compare` follows SimGear's `doComparison` (`condition.cxx:302`) — the
+**property's type** decides and the `<value>` is converted to it (bool → bool,
+int → int, float → float, string → string; a missing property is false). Test:
+`a_condition_compares_like_simgear_not_like_rust_equality`, on the cockpit's own
+XML fragment.
+
+Measured: with the livery back at the aircraft's default (`id = 1`, "PAN R1",
+`advanced_gauges = 0`) the J8 and the plain instrument groups load; with
+`id = 5` ("Silver R1B", `advanced_gauges = 1`) the advanced ones do. The livery
+choice lives in the launcher's property cache: `POST /api/prop/clear` **only with
+a `path`** — `{"all": true}` wipes the operator's overrides too (it did).
 
 No learning-loop round was needed (the 312 defaults were enough). What remains
 for the G91 to *fly* is not data but a bridge: the scripts write their commands
