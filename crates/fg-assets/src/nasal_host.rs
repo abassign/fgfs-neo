@@ -721,6 +721,11 @@ impl fg_nasal::Host for FgNasalHost {
     }
 
     fn call(&mut self, name: &str, me: &Value, args: &[Value]) -> Result<Value, String> {
+        // Un meccanismo, un file: `io.*` e le funzioni di file che FG dà come
+        // globali vivono in `nasal_io.rs` (ADR 0004 §3).
+        if io_api::owns(name) {
+            return self.call_io(name, args);
+        }
         // livello basso di `props` (`_globals`, `_setValue`, …): non tutte le
         // funzioni con `_` sono di props (`_setlistener`, `_cmdarg` no)
         if LOWLEVEL_PROPS.contains(&name) {
@@ -880,124 +885,6 @@ impl fg_nasal::Host for FgNasalHost {
                 Some(Value::Nil) | None => Ok(Value::Nil),
                 Some(other) => Ok(other.clone()),
             },
-            "io.include" => {
-                let path = sarg(0).ok_or("io.include(path)")?;
-                Ok(Value::Num(if self.io_include(&path) { 1.0 } else { 0.0 }))
-            }
-            "io.read_properties" => {
-                let path = sarg(0).ok_or("io.read_properties(path)")?;
-                let Some(file) = self.resolve(&path) else {
-                    return Err(format!("io.read_properties: file non trovato: {path}"));
-                };
-                let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-                self.detached += 1;
-                let base = format!("{}/read{}", self.log_prefix, self.detached);
-                self.tree
-                    .load_xml(&text, &base)
-                    .map_err(|e| format!("io.read_properties {path}: {e}"))?;
-                let id = self
-                    .tree
-                    .get_node(&base)
-                    .ok_or("io.read_properties: albero vuoto")?;
-                Ok(Value::ghost(NODE_TAG, id as u64))
-            }
-            "io.write_properties" => {
-                let (Some(path), Some(node)) = (sarg(0), args.get(1)) else {
-                    return Err("io.write_properties(path, node)".into());
-                };
-                let Some(file) = self.resolve(&path) else {
-                    return Err(format!(
-                        "io.write_properties: percorso non scrivibile: {path}"
-                    ));
-                };
-                let Some(id) = node_id(node) else {
-                    return Err("io.write_properties: serve un nodo".into());
-                };
-                let text = write_properties(&self.tree, id);
-                std::fs::write(file, text).map_err(|e| e.to_string())?;
-                Ok(Value::Num(1.0))
-            }
-            // `io.subdirectories(path)` (`iolib.c`, `f_subdirectories`): the
-            // directory *names* under a path, which `modules.nas` uses to find
-            // the modules of FGData (C164).
-            // `io.is_directory` / `io.is_file` / `io.exists` (`iolib.c`): the
-            // module loader checks the path before including it (C164).
-            "io.is_directory" | "io.is_file" | "io.exists" => {
-                let path = sarg(0).unwrap_or_default();
-                let resolved = self.resolve(&path);
-                let md = resolved.as_deref().and_then(|f| std::fs::metadata(f).ok());
-                let ok = match name {
-                    "io.is_directory" => md.as_ref().is_some_and(|m| m.is_dir()),
-                    "io.is_file" => md.as_ref().is_some_and(|m| m.is_file()),
-                    _ => md.is_some(),
-                };
-                Ok(Value::Num(if ok { 1.0 } else { 0.0 }))
-            }
-            "io.subdirectories" => {
-                let path = sarg(0).unwrap_or_default();
-                let Some(dir) = self.resolve(&path) else {
-                    return Ok(Value::vec(Vec::new()));
-                };
-                let mut names: Vec<String> = std::fs::read_dir(&dir)
-                    .map(|entries| {
-                        entries
-                            .flatten()
-                            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                            .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                names.sort();
-                Ok(Value::vec(
-                    names
-                        .into_iter()
-                        .map(|n| Value::str(&n))
-                        .collect::<Vec<_>>(),
-                ))
-            }
-            "io.stat" => {
-                let path = sarg(0).ok_or("io.stat(path)")?;
-                let Some(file) = self.resolve(&path) else {
-                    return Ok(Value::Nil);
-                };
-                let md = std::fs::metadata(&file).map_err(|e| e.to_string())?;
-                // **Il vettore è quello di FG** (`iolib.c`, `f_stat`): 12
-                // posizioni, con `size` a **7** e il tipo — una **stringa**
-                // ("reg", "dir", …) — a **11**. `fgdata/Nasal/io.nas` legge
-                // proprio `st[7]` e `st[11] == "dir"`: con un vettore corto o
-                // con un altro ordine, `io.include` si ferma su "vector index
-                // out of bounds" (misurato 2026-11-20).
-                let ty = if md.is_dir() { "dir" } else { "reg" };
-                let mut fields = vec![Value::Num(0.0); 11];
-                fields[7] = Value::Num(md.len() as f64);
-                fields[9] = Value::Num(
-                    md.modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.0),
-                );
-                fields.push(Value::str(ty));
-                Ok(Value::vec(fields))
-            }
-            "io.readfile" => {
-                let path = sarg(0).ok_or("io.readfile(path)")?;
-                let file = self
-                    .resolve(&path)
-                    .ok_or(format!("file non trovato: {path}"))?;
-                let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
-                Ok(Value::str(&text))
-            }
-            "io.writefile" => {
-                let (Some(path), Some(data)) = (sarg(0), sarg(1)) else {
-                    return Err("io.writefile(path, data)".into());
-                };
-                let file = self
-                    .resolve(&path)
-                    .ok_or(format!("percorso non scrivibile: {path}"))?;
-                std::fs::write(file, data).map_err(|e| e.to_string())?;
-                Ok(Value::Num(1.0))
-            }
             // ---------------- nodi di proprietà ----------------
             // `props.Node` di fgdata tiene il ghost SGPropertyNode nel campo
             // `_g` e chiama le primitive di basso livello come
@@ -1410,29 +1297,6 @@ impl fg_nasal::Host for FgNasalHost {
             "abort" => Err("abort()".into()),
             "_fgcommand" | "addcommand" | "removecommand" | "_cmdarg" | "_interpolate" => {
                 Ok(Value::Nil)
-            }
-            "resolvepath" => match sarg(0).and_then(|p| self.resolve(&p)) {
-                Some(p) => Ok(Value::str(&p.display().to_string())),
-                None => Ok(Value::Nil),
-            },
-            "finddata" => match self.search.first() {
-                Some(p) => Ok(Value::str(&p.display().to_string())),
-                None => Ok(Value::Nil),
-            },
-            "directory" => {
-                let path = sarg(0).unwrap_or_default();
-                let dir = self
-                    .resolve(&path)
-                    .or_else(|| self.search.first().map(|b| b.join(&path)));
-                let mut out = Vec::new();
-                if let Some(dir) = dir {
-                    if let Ok(rd) = std::fs::read_dir(dir) {
-                        for e in rd.flatten() {
-                            out.push(Value::str(&e.file_name().to_string_lossy()));
-                        }
-                    }
-                }
-                Ok(Value::vec(out))
             }
             // ---------------- io: handle di file e buffer binari ----------
             // `open`/`read`/`close` e `bits.buf`/`bits.string` sono il minimo che
@@ -2785,6 +2649,9 @@ pub fn startup(root: &Path) -> Option<(NasalRuntime, PathBuf)> {
     rt.pump(0.0);
     Some((rt, set_file))
 }
+
+#[path = "nasal_io.rs"]
+mod io_api;
 
 #[cfg(test)]
 #[path = "nasal_host_tests.rs"]
