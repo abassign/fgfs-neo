@@ -453,6 +453,26 @@ Measured: with the livery back at the aircraft's default (`id = 1`, "PAN R1",
 choice lives in the launcher's property cache: `POST /api/prop/clear` **only with
 a `path`** — `{"all": true}` wipes the operator's overrides too (it did).
 
+### What the pilot assistant needs, in order (C164, measured)
+
+The G91's pilot assistant is loaded **on demand** by the aircraft's own module
+loader, so the chain has four doors before it can fly anything:
+
+```
+menu → sim/G91/menu/command → menu.nas → gui.Dialog.new(G91-Pilot-Assistant.xml)
+  → "Set active/idle" (nasal binding: needs `eval` on the control socket)
+    → sim/G91/nasal/modules/set-active-autopilot = 1
+      → load_modules.nas (1 s timer) → modules.Module.load()
+        → io.load_nasal   <- the one missing binding
+          → pilot_assistant.nas (take-off needs on-ground > 0, landing needs navdata)
+```
+
+`docs/nasal-api.md` holds the inventory: what FG's Nasal API offers (C++ bindings
++ the fgdata library), what we implement, what is vendored, and what is missing
+with the cost of each gap. The rule from here on: the list comes from FG's own
+sources, and it is implemented as a **batch with a test each** — not one binding
+per log line.
+
 No learning-loop round was needed (the 312 defaults were enough). What remains
 for the G91 to *fly* is not data but a bridge: the scripts write their commands
 into `/fdm/jsbsim/**` **in our tree**, and the child process has its own — today

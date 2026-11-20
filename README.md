@@ -54,6 +54,7 @@ Licenza: GPL-2.0-or-later (vedi `LICENSE`), la stessa di FlightGear.
 | [`docs/adr/0005-one-tree-many-clients.md`](docs/adr/0005-one-tree-many-clients.md) | **l'albero delle proprietà come bus**: mappa dei moduli, tabella di proprietà dei sottoalberi, routing al posto del polling, milestone M1–M5 |
 | [`docs/compat-ledger.md`](docs/compat-ledger.md) | ogni workaround censito: dove vive, perché (misurato), test che lo copre, **condizione di rimozione** |
 | [`AGENTS.md`](AGENTS.md) | le regole che valgono per chiunque tocchi il codice (anche un agente) |
+| [`docs/nasal-api.md`](docs/nasal-api.md) | **the Nasal API an aircraft expects**: what FG's C++ bindings and fgdata library give, what we implement, what is vendored, what is missing and what each gap costs |
 | [`docs/nasal-rust.md`](docs/nasal-rust.md) · [`docs/interaction.md`](docs/interaction.md) · [`docs/world-precision.md`](docs/world-precision.md) | Nasal, cabina, precisione del mondo |
 | [`docs/renderer-2026.md`](docs/renderer-2026.md) · [`docs/backlog.md`](docs/backlog.md) · [`docs/adr/`](docs/adr/) | il piano di fondo, il lavoro aperto con le misure, le decisioni |
 
