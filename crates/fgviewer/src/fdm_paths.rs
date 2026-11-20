@@ -237,6 +237,38 @@ fn nasal_fdm_literals(aircraft_dir: &Path, marker: &str, cap: usize) -> Vec<Stri
     out
 }
 
+/// Does the FDM read this path? ([`Declarations::roots`] lists what its model
+/// references on the FG side.)
+///
+/// Two details, both measured: the comparison is on the **whole path**, so a
+/// write under `/sim/G91/gauge/…` no longer travels just because the model reads
+/// `/sim/time/elapsed-sec` (C166); and it ignores the `[n]` index, because a
+/// model writes `/controls/engines/engine/throttle` for all engines while the
+/// tree holds `/controls/engines/engine[0]/throttle` — JSBSim resolves the index
+/// itself.
+pub fn references(path: &str, roots: &[String]) -> bool {
+    let plain = without_indices(path);
+    roots.iter().any(|root| {
+        let root = without_indices(root);
+        plain == root || plain.starts_with(&format!("{root}/"))
+    })
+}
+
+/// `…/engine[0]/throttle` → `…/engine/throttle` (see [`references`]).
+fn without_indices(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut depth = 0usize;
+    for c in path.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Which of the scripts' writes must travel to the FDM child process.
 ///
 /// The rule (JS-07): what the aircraft's Nasal writes under `/fdm/jsbsim/**` is
@@ -270,10 +302,8 @@ pub fn forwarded_writes(
         // the same names share one tree in FG (C162).
         let (tail, absolute) = match path.strip_prefix("/fdm/jsbsim/") {
             Some(tail) => (tail, false),
-            None => match roots.iter().find(|root| path.starts_with(root.as_str())) {
-                Some(_) => (path.as_str(), true),
-                None => continue,
-            },
+            None if references(path, roots) => (path.as_str(), true),
+            None => continue,
         };
         if !absolute {
             let published = outputs.iter().any(|o| o == tail);
@@ -351,6 +381,27 @@ mod tests {
             nasal_fdm_reads(&dir),
             vec!["propulsion/engine[0]/n1".to_string()]
         );
+    }
+
+    #[test]
+    fn only_what_the_model_reads_travels() {
+        // C166: the whole path, not the first segment. `/sim` used to send every
+        // gauge and livery write to JSBSim as junk.
+        let roots = vec![
+            "/sim/time/elapsed-sec".to_string(),
+            "/controls/gear/gear-down".to_string(),
+            "/controls/engines/engine/throttle".to_string(),
+        ];
+        assert!(references("/controls/gear/gear-down", &roots));
+        assert!(references("/sim/time/elapsed-sec", &roots));
+        assert!(
+            !references("/sim/G91/gauge/J8/flag_return", &roots),
+            "la scrittura di uno strumento non deve andare all'FDM"
+        );
+        assert!(!references("/controls/gear/gear-up", &roots));
+        // The model's spelling has no index; the tree's has (JSBSim resolves it).
+        assert!(references("/controls/engines/engine[0]/throttle", &roots));
+        assert!(references("/controls/engines/engine[3]/throttle", &roots));
     }
 
     #[test]

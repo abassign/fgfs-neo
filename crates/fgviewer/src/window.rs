@@ -1478,7 +1478,7 @@ impl App {
                 // the FG-side roots its model reads (C162/C164) — go to the physics.
                 let tail = match path.strip_prefix("/fdm/jsbsim/") {
                     Some(tail) => Some(tail.to_string()),
-                    None if scene.fdm_roots.iter().any(|r| path.starts_with(r.as_str())) => {
+                    None if crate::fdm_paths::references(&path, &scene.fdm_roots) => {
                         Some(path.clone())
                     }
                     None => None,

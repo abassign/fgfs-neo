@@ -62,10 +62,10 @@ pub fn scan(
         .into_iter()
         .collect();
     let engines = fg_sim::jsbsim::engine_count(&model, &systems);
-    let roots = fg_sim::jsbsim::referenced_roots(&model, &systems);
+    let roots = fg_sim::jsbsim::referenced_paths(&model, &systems);
     if !roots.is_empty() {
         log::info!(
-            "FDM: the model reads {} FG-side roots: {}",
+            "FDM: the model reads {} FG-side paths: {}",
             roots.len(),
             roots.join(" ")
         );

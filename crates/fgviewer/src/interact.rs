@@ -201,14 +201,7 @@ impl<'a> Runner<'a> {
         // (`/controls/gear/…`) as the absolute path it wrote (C162).
         let tail = match path.strip_prefix("/fdm/jsbsim/") {
             Some(tail) => tail,
-            None if self
-                .physics
-                .roots
-                .iter()
-                .any(|root| path.starts_with(root.as_str())) =>
-            {
-                path.as_str()
-            }
+            None if crate::fdm_paths::references(&path, self.physics.roots) => path.as_str(),
             None => return,
         };
         let value = self

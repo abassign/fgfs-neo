@@ -325,40 +325,50 @@ pub fn engine_count(model_xml: &Path, systems_dirs: &[PathBuf]) -> usize {
     engines
 }
 
-/// The property **roots** the model reads from outside its own subtree
-/// (`/controls`, `/gear`, `/instrumentation`, …), sorted and deduplicated.
+/// The property **paths** the model reads from outside its own subtree
+/// (`/controls/gear/gear-down`, `/instrumentation/altimeter/setting-inhg`, …),
+/// sorted and deduplicated.
 ///
 /// FlightGear and the FDM share one tree, so a model's `<default
 /// value="/controls/gear/gear-down"/>` is a *reference* to the FG side and any
-/// write there is seen by the physics. With a stand-alone JSBSim the only
-/// channel is the control socket, so the bridge has to know which FG-side roots
-/// travel: measured on the G91, 27 `/instrumentation`, 16 `/rendering`, 10
-/// `/sim`, 10 `/controls`, plus `/position`, `/velocities`, `/orientation`,
-/// `/autopilot`. Without them the gear handle never reached the gear system and
-/// `context/gears/on-ground` stayed 0, so the take-off automation could not even
-/// start (C162).
+/// write there is seen by the physics. With a stand-alone JSBSim the only channel
+/// is the control socket, so the bridge has to know which FG-side writes travel:
+/// measured on the G91, 27 `/instrumentation`, 16 `/rendering`, 10 `/sim`,
+/// 10 `/controls`, plus `/position`, `/velocities`, `/orientation`, `/autopilot`.
+/// Without them the gear handle never reached the gear system and
+/// `context/gears/on-ground` stayed 0 (C162).
+///
+/// The **whole path** is returned, not its first segment: `/sim` alone made every
+/// write the scripts make under `/sim/**` (the G91's gauges, the livery, the
+/// views) travel to JSBSim as junk nodes (C166). JSBSim's own subtree is not
+/// listed — that one travels under the `/fdm/jsbsim/` prefix itself.
 ///
 /// Only absolute references in **element text** and `value=` are collected: the
 /// model's own relative names are its own `/fdm/jsbsim` subtree.
-pub fn referenced_roots(model_xml: &Path, systems_dirs: &[PathBuf]) -> Vec<String> {
+pub fn referenced_paths(model_xml: &Path, systems_dirs: &[PathBuf]) -> Vec<String> {
     let mut pending: Vec<(PathBuf, usize)> = vec![(model_xml.to_path_buf(), 0)];
     let mut seen: Vec<PathBuf> = Vec::new();
-    let mut roots: Vec<String> = Vec::new();
-    let add = |text: &str, roots: &mut Vec<String>| {
+    let mut paths: Vec<String> = Vec::new();
+    let add = |text: &str, paths: &mut Vec<String>| {
         let text = text.trim();
         let Some(rest) = text.strip_prefix('/') else {
             return;
         };
-        let Some(root) = rest.split('/').next().filter(|r| !r.is_empty()) else {
+        let Some(first) = rest.split('/').next().filter(|r| !r.is_empty()) else {
             return;
         };
         // JSBSim's own subtree is handled by the `/fdm/jsbsim/` prefix itself.
-        if root == "fdm" {
+        if first == "fdm" {
             return;
         }
-        let root = format!("/{root}");
-        if !roots.contains(&root) {
-            roots.push(root);
+        let path = text.trim_end_matches('/').to_string();
+        // A `<default value="/controls/gear/brake-parking == 0">` carries a
+        // JSBSim *expression*, not a node name: it can never match a write.
+        if path.contains(' ') || path.contains('=') || path.contains('<') {
+            return;
+        }
+        if !paths.contains(&path) {
+            paths.push(path);
         }
     };
     while let Some((file, depth)) = pending.pop() {
@@ -374,10 +384,10 @@ pub fn referenced_roots(model_xml: &Path, systems_dirs: &[PathBuf]) -> Vec<Strin
         };
         for node in doc.descendants().filter(|n| n.is_element()) {
             if let Some(value) = node.attribute("value") {
-                add(value, &mut roots);
+                add(value, &mut paths);
             }
             if let Some(text) = node.text() {
-                add(text, &mut roots);
+                add(text, &mut paths);
             }
             if node.has_tag_name("system")
                 && let Some(name) = node.attribute("file")
@@ -388,8 +398,8 @@ pub fn referenced_roots(model_xml: &Path, systems_dirs: &[PathBuf]) -> Vec<Strin
             }
         }
     }
-    roots.sort();
-    roots
+    paths.sort();
+    paths
 }
 
 /// `<system file="X">` -> the file JSBSim loads: next to the including model,
@@ -415,7 +425,7 @@ mod tests {
     use crate::jsbsim::test_support::temp_dir;
 
     #[test]
-    fn the_roots_the_model_reads_on_the_fg_side_are_found() {
+    fn the_paths_the_model_reads_on_the_fg_side_are_found() {
         // C162: the model references FG-side properties (`/controls/gear/…`) and
         // those writes have to travel to the FDM child process.
         let dir = temp_dir("roots");
@@ -446,10 +456,14 @@ mod tests {
                </system>"#,
         )
         .unwrap();
-        let roots = referenced_roots(&dir.join("AC-JSBSim.xml"), &[systems]);
+        let paths = referenced_paths(&dir.join("AC-JSBSim.xml"), &[systems]);
         assert_eq!(
-            roots,
-            vec!["/controls".to_string(), "/instrumentation".to_string()]
+            paths,
+            vec![
+                "/controls/gear/gear-down".to_string(),
+                "/instrumentation/altimeter/indicated-altitude-ft".to_string()
+            ],
+            "i percorsi interi, non il primo segmento (C166)"
         );
         std::fs::remove_dir_all(dir).ok();
     }
