@@ -1762,26 +1762,42 @@ pub fn eval(c: &Cond, props: &Tree) -> bool {
         Cond::Or(v) => v.iter().any(|c| eval(c, props)),
         Cond::Not(c) => !eval(c, props),
         Cond::Truthy(p) => props.get_bool(p, false),
-        Cond::Eq(p, v) => cmp(props, p, v, |a, b| a == b),
-        Cond::Ne(p, v) => cmp(props, p, v, |a, b| a != b),
-        Cond::Gt(p, v) => num_cmp(props, p, v, |a, b| a > b),
-        Cond::Ge(p, v) => num_cmp(props, p, v, |a, b| a >= b),
-        Cond::Lt(p, v) => num_cmp(props, p, v, |a, b| a < b),
-        Cond::Le(p, v) => num_cmp(props, p, v, |a, b| a <= b),
+        Cond::Eq(p, v) => compare(props, p, v) == Some(std::cmp::Ordering::Equal),
+        Cond::Ne(p, v) => compare(props, p, v).is_some_and(|o| o != std::cmp::Ordering::Equal),
+        Cond::Gt(p, v) => compare(props, p, v) == Some(std::cmp::Ordering::Greater),
+        Cond::Ge(p, v) => matches!(
+            compare(props, p, v),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        ),
+        Cond::Lt(p, v) => compare(props, p, v) == Some(std::cmp::Ordering::Less),
+        Cond::Le(p, v) => matches!(
+            compare(props, p, v),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ),
     }
 }
 
-fn cmp(
-    props: &Tree,
-    path: &str,
-    expected: &PropValue,
-    f: impl Fn(&fg_props::PropValue, &fg_props::PropValue) -> bool,
-) -> bool {
-    let Some(actual) = props.get(path) else {
-        return false;
-    };
+/// SimGear's `doComparison` (`condition.cxx:302`): **the type of the property
+/// decides** how the two sides are compared — bool against bool, int against int,
+/// float against float, string against string — and the `<value>` is converted to
+/// it.
+///
+/// Comparing our typed values with `PartialEq` was wrong: the G91's cockpit gates
+/// every instrument group with `<equals><property>…/advanced_gauges</property>
+/// <value>0</value></equals>`, the property is an **int** (the model declares it
+/// `type="int"`), the value parses as a **float**, and `Int(0) != Float(0.0)` —
+/// so both variants of each gauge group were false and the parts were never
+/// loaded ("una serie di strumenti non sono caricati", the J8 among them — C165).
+fn compare(props: &Tree, path: &str, expected: &PropValue) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let actual = props.get(path)?;
     let want = tree_value(expected);
-    f(&actual, &want)
+    Some(match &actual {
+        fg_props::PropValue::Bool(b) => b.cmp(&want.as_bool()),
+        fg_props::PropValue::Int(i) => i.cmp(&want.as_i64()),
+        fg_props::PropValue::Float(f) => f.partial_cmp(&want.as_f64()).unwrap_or(Ordering::Equal),
+        fg_props::PropValue::String(s) => s.as_ref().cmp(want.as_string().as_ref()),
+    })
 }
 
 /// `fg_scene::props::PropValue` (formato di filo) → valore dell'albero.
@@ -1791,16 +1807,6 @@ fn tree_value(v: &PropValue) -> fg_props::PropValue {
         PropValue::Number(n) => fg_props::PropValue::Float(*n),
         PropValue::Text(s) => fg_props::PropValue::String(std::rc::Rc::from(s.as_str())),
     }
-}
-
-fn num_cmp(props: &Tree, path: &str, expected: &PropValue, f: impl Fn(f64, f64) -> bool) -> bool {
-    let Some(a) = props.get(path) else {
-        return false;
-    };
-    let Some(b) = expected.as_number() else {
-        return false;
-    };
-    f(a.as_f64(), b)
 }
 
 fn transform_mesh(mesh: &mut fg_scene::Mesh, m: &Mat4) {
@@ -1979,6 +1985,59 @@ mod tests {
             fg_props::PropValue::String("   ".into()),
         );
         assert_eq!(anims.texture_overrides(&props)[0].1, "fuselage.png");
+    }
+
+    #[test]
+    fn a_condition_compares_like_simgear_not_like_rust_equality() {
+        // The G91's cockpit gates each instrument group with
+        // `<equals><property>…/advanced_gauges</property><value>0</value></equals>`
+        // where the property is an **int** and the value parses as a **float**
+        // (C165). SimGear compares in the type of the property; strict `PartialEq`
+        // on the typed values made every such gate false and the parts were never
+        // loaded.
+        let xml = r#"<condition><equals>
+                        <property>sim/G91/liveries/active/advanced_gauges</property>
+                        <value>0</value>
+                      </equals></condition>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let cond = parse_cond_node(doc.root_element()).expect("condizione");
+        let mut tree = Tree::new();
+        for value in [
+            fg_props::PropValue::Int(0),
+            fg_props::PropValue::Float(0.0),
+            fg_props::PropValue::Bool(false),
+            fg_props::PropValue::String("0".into()),
+        ] {
+            tree.set("/sim/G91/liveries/active/advanced_gauges", value.clone());
+            assert!(
+                eval(&cond, &tree),
+                "equals 0 con {value:?} deve essere vera"
+            );
+        }
+        for value in [
+            fg_props::PropValue::Int(1),
+            fg_props::PropValue::Float(1.0),
+            fg_props::PropValue::Bool(true),
+        ] {
+            tree.set("/sim/G91/liveries/active/advanced_gauges", value.clone());
+            assert!(
+                !eval(&cond, &tree),
+                "equals 0 con {value:?} deve essere falsa"
+            );
+        }
+        // A missing property is false, like SimGear's "incompletely specified".
+        let empty = Tree::new();
+        assert!(!eval(&cond, &empty));
+
+        // Strings compare as strings, and the ordering follows the same rule.
+        let xml = r#"<condition><equals><property>sim/x/name</property><value>abc</value></equals></condition>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let cond = parse_cond_node(doc.root_element()).expect("condizione");
+        let mut tree = Tree::new();
+        tree.set("/sim/x/name", fg_props::PropValue::String("abc".into()));
+        assert!(eval(&cond, &tree));
+        tree.set("/sim/x/name", fg_props::PropValue::String("abd".into()));
+        assert!(!eval(&cond, &tree));
     }
 
     #[test]

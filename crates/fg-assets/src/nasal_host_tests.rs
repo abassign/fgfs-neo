@@ -5,7 +5,7 @@
 
 use super::*;
 
-fn temp_aircraft(set_xml: &str, extra: &[(&str, &str)]) -> PathBuf {
+pub(super) fn temp_aircraft(set_xml: &str, extra: &[(&str, &str)]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "fg-host-{}-{:?}",
         std::process::id(),
@@ -383,68 +383,6 @@ fn listeners_fire_after_the_change() {
     assert_eq!(
         rt.prop_map().get("/result/seen"),
         Some(&fg_scene::props::PropValue::Number(40.0))
-    );
-    std::fs::remove_dir_all(dir).ok();
-}
-
-#[test]
-fn a_value_mirrored_from_the_scene_wakes_the_listener_without_becoming_a_command() {
-    // L'avviamento motore del G91 parte da un listener su
-    // `/fdm/jsbsim/systems/starter/gui/autostart-activate`, che il pannello
-    // scrive nello specchio scena→script: un valore che *non* è un comando
-    // dello script, ma che deve comunque svegliare il listener (C155).
-    let mut rt = NasalRuntime::new(Vec::new());
-    rt.run_source(
-        r#"setlistener("/fdm/jsbsim/systems/starter/gui/autostart-activate", func(node) {
-               setprop("/prova/fase", node.getValue());
-           });"#,
-        "engine_starter.nas",
-    );
-    assert!(rt.errors.is_empty(), "errori: {:?}", rt.errors);
-    rt.pump(0.0);
-    let _ = rt.take_written();
-    let mut tree = fg_props::Tree::new();
-    tree.set(
-        "/fdm/jsbsim/systems/starter/gui/autostart-activate",
-        PropValue::Int(1),
-    );
-    assert_eq!(rt.sync_from_tree(&tree, &["/fdm"]), 1);
-    rt.pump(0.0);
-    assert_eq!(
-        rt.prop_map().get("/prova/fase"),
-        Some(&fg_scene::props::PropValue::Number(1.0)),
-        "il listener deve essere scattato sul valore dello specchio"
-    );
-    // …ma il valore dello specchio non torna all'FDM come comando.
-    let written = rt.take_written();
-    assert!(
-        !written
-            .iter()
-            .any(|(p, _)| p.contains("autostart-activate")),
-        "scritture: {written:?}"
-    );
-}
-
-#[test]
-fn timers_run_on_pump_and_honour_the_delay() {
-    let dir = temp_aircraft(
-        r#"<PropertyList>
-             <nasal><script>
-               settimer(func { setprop("/result/now", 1); }, 0.25);
-             </script></nasal>
-           </PropertyList>"#,
-        &[],
-    );
-    let set_file = dir.join("test-set.xml");
-    let mut rt = NasalRuntime::with_set_file(&set_file, vec![dir.clone()]).unwrap();
-    rt.run_aircraft_scripts(&set_file);
-    assert!(!rt.prop_map().contains_key("/result/now"));
-    rt.pump(0.1); // non ancora scaduto
-    assert!(!rt.prop_map().contains_key("/result/now"));
-    rt.pump(0.2);
-    assert_eq!(
-        rt.prop_map().get("/result/now"),
-        Some(&fg_scene::props::PropValue::Number(1.0))
     );
     std::fs::remove_dir_all(dir).ok();
 }

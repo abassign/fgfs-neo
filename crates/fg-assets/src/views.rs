@@ -171,9 +171,9 @@ pub fn adjust_offset(tree: &Tree) -> [f32; 3] {
 /// Everything FG's view properties say about the camera: not only the
 /// translation (C122) but the **angular** offsets and the field of view.
 ///
-/// `ab-camera` (the aircraft's own camera automation, and now the renderer's Rust
-/// port) moves all of these: keeping only the offsets meant "the camera moves but
-/// nothing happens", because the rotations and the zoom were dropped.
+/// `ab-camera` — the aircraft's own camera automation, its Nasal script — moves
+/// all of these: keeping only the offsets meant "the camera moves but nothing
+/// happens", because the rotations and the zoom were dropped.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ViewAdjust {
     pub offset: [f32; 3],

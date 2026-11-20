@@ -129,6 +129,9 @@ pub struct FgNasalHost {
     /// gli script dell'aereo non vedevano **nessun** cambiamento esterno e un
     /// listener come quello dell'avviamento motore non scattava mai (C155).
     external_changes: Vec<Change>,
+    /// Cambi già registrati come comandi (`written`) e non ancora offerti ai
+    /// listener: in FG una `setprop` è **un** evento, comando *e* notifica (C160).
+    notify: Vec<Change>,
     /// Superfici Canvas dichiarate dagli script (dato, vedi [`CanvasRecord`]).
     canvases: Vec<CanvasRecord>,
     /// Metodi Canvas che abbiamo ignorato (una volta ciascuno) e quante volte.
@@ -181,6 +184,7 @@ impl FgNasalHost {
             files: Vec::new(),
             written: Vec::new(),
             external_changes: Vec::new(),
+            notify: Vec::new(),
             canvases: Vec::new(),
             canvas_ignored: std::collections::BTreeMap::new(),
             timers: Vec::new(),
@@ -227,6 +231,11 @@ impl FgNasalHost {
             "stat",
             "readln",
             "maketimestamp",
+            // `NasalPositioned.cxx` (`geodinfo`, …): FG le dà come globali.
+            "geodinfo",
+            // `globals.nas`: `isahash(obj) and obj["parents"]` — pure Nasal in
+            // FG, and `modules.nas` (the aircraft's module loader) needs it.
+            "isa",
         ];
         // `props.nas` chiama le primitive come funzioni globali
         globals.extend_from_slice(LOWLEVEL_PROPS);
@@ -246,6 +255,13 @@ impl FgNasalHost {
         props.set(
             fg_nasal::value::Key::Str(Rc::from("Node")),
             Value::hash(node_class),
+        );
+        // `props.getNode(path, create)` — fgdata's `props.nas` defines it as
+        // `call(props.globals.getNode, arg, props.globals)`, and the libraries
+        // use it (`modules.nas` line 32). One line, same semantics.
+        props.set(
+            fg_nasal::value::Key::Str(Rc::from("getNode")),
+            Value::Builtin("props.getNode"),
         );
         g.define("props", Value::hash(props));
 
@@ -273,6 +289,10 @@ impl FgNasalHost {
             "io.stat",
             "io.readfile",
             "io.writefile",
+            "io.subdirectories",
+            "io.is_directory",
+            "io.is_file",
+            "io.exists",
         ] {
             let short = f.rsplit('.').next().unwrap_or(f);
             io.set(
@@ -657,6 +677,26 @@ pub fn to_prop(v: &Value) -> PropValue {
     }
 }
 
+/// `isa(obj, class)` walking `parents` (fgdata's `globals.nas`). Bounded: a
+/// class graph with a cycle would otherwise recurse for ever.
+fn is_instance_of(obj: &Value, class: &Value, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Value::Hash(h) = obj else {
+        return false;
+    };
+    let parents = h
+        .borrow()
+        .get(&fg_nasal::value::Key::Str(Rc::from("parents")));
+    let Some(Value::Vec(list)) = parents else {
+        return false;
+    };
+    let list = list.borrow().clone();
+    list.iter()
+        .any(|c| fg_nasal::interp::equal(c, class) || is_instance_of(c, class, depth + 1))
+}
+
 /// Valore di proprietà → valore Nasal (bool come 1/0, come in FG).
 pub fn from_prop(v: &PropValue) -> Value {
     match v {
@@ -743,7 +783,17 @@ impl fg_nasal::Host for FgNasalHost {
                 Ok(got.unwrap_or(Value::Nil))
             }
             "setlistener" => {
-                let path = sarg(0).ok_or("setlistener(path, func)")?;
+                // FG's `setlistener` takes a **path or a node**: `modules.nas`
+                // passes `props.Node` objects (`setlistener(obj.reloadN, func)`),
+                // and with a path-only version the whole module loader stopped
+                // (C164).
+                let path = match args.first() {
+                    Some(v) => match node_id(v) {
+                        Some(id) => self.tree.path_of(id),
+                        None => sarg(0).ok_or("setlistener(path, func)")?,
+                    },
+                    None => return Err("setlistener(path, func)".into()),
+                };
                 let func = args.get(1).cloned().unwrap_or(Value::Nil);
                 if !matches!(func, Value::Func(_) | Value::Builtin(_)) {
                     return Err("setlistener: secondo argomento non è una funzione".into());
@@ -866,6 +916,44 @@ impl fg_nasal::Host for FgNasalHost {
                 let text = write_properties(&self.tree, id);
                 std::fs::write(file, text).map_err(|e| e.to_string())?;
                 Ok(Value::Num(1.0))
+            }
+            // `io.subdirectories(path)` (`iolib.c`, `f_subdirectories`): the
+            // directory *names* under a path, which `modules.nas` uses to find
+            // the modules of FGData (C164).
+            // `io.is_directory` / `io.is_file` / `io.exists` (`iolib.c`): the
+            // module loader checks the path before including it (C164).
+            "io.is_directory" | "io.is_file" | "io.exists" => {
+                let path = sarg(0).unwrap_or_default();
+                let resolved = self.resolve(&path);
+                let md = resolved.as_deref().and_then(|f| std::fs::metadata(f).ok());
+                let ok = match name {
+                    "io.is_directory" => md.as_ref().is_some_and(|m| m.is_dir()),
+                    "io.is_file" => md.as_ref().is_some_and(|m| m.is_file()),
+                    _ => md.is_some(),
+                };
+                Ok(Value::Num(if ok { 1.0 } else { 0.0 }))
+            }
+            "io.subdirectories" => {
+                let path = sarg(0).unwrap_or_default();
+                let Some(dir) = self.resolve(&path) else {
+                    return Ok(Value::vec(Vec::new()));
+                };
+                let mut names: Vec<String> = std::fs::read_dir(&dir)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                names.sort();
+                Ok(Value::vec(
+                    names
+                        .into_iter()
+                        .map(|n| Value::str(&n))
+                        .collect::<Vec<_>>(),
+                ))
             }
             "io.stat" => {
                 let path = sarg(0).ok_or("io.stat(path)")?;
@@ -1036,22 +1124,50 @@ impl fg_nasal::Host for FgNasalHost {
                     .collect();
                 Ok(Value::vec(list))
             }
+            "isa" => {
+                // `globals.nas`: `if (ishash(obj) and obj["parents"] != nil) foreach
+                // (c; obj.parents) if (c == class or isa(c, class)) return 1;`
+                let (Some(obj), Some(class)) = (args.first(), args.get(1)) else {
+                    return Ok(Value::Num(0.0));
+                };
+                Ok(Value::Num(if is_instance_of(obj, class, 0) {
+                    1.0
+                } else {
+                    0.0
+                }))
+            }
+            "props.getNode" => {
+                let path = sarg(0).unwrap_or_default();
+                let create = args.get(1).and_then(|v| v.to_num_value()).unwrap_or(0.0) != 0.0;
+                match self.tree.get_node(&fg_props::normalize(&path)) {
+                    Some(id) => Ok(Value::ghost(NODE_TAG, id as u64)),
+                    None if create => {
+                        let id = self.tree.get_or_create(&fg_props::normalize(&path));
+                        Ok(Value::ghost(NODE_TAG, id as u64))
+                    }
+                    None => Ok(Value::Nil),
+                }
+            }
             "Node.initNode" => {
-                // crea se manca; se c'è già non tocca il valore (semantica FG)
+                // `props.nas`: a node that exists **without** a value takes the one
+                // given here; one that has a value keeps it (`accelerometer/max`,
+                // C161).
                 let id = node_id(me).ok_or(name)?;
                 let rel = sarg(0).ok_or("Node.initNode(path, value, type)")?;
                 let path = self.join(id, &rel);
-                let existing = self.tree.get_node(&path);
                 let nid = self.tree.get_or_create(&path);
-                if existing.is_none() {
-                    if let Some(v) = args.get(1) {
-                        let ty = sarg(2);
-                        let pv = match ty {
-                            Some(t) => to_prop(v).coerce(&t),
-                            None => to_prop(v),
-                        };
-                        self.tree.set_node_value(nid, pv);
-                    }
+                let force = args.get(3).and_then(|v| v.to_num_value()).unwrap_or(0.0) != 0.0;
+                if force {
+                    self.tree.clear_node_value(nid);
+                }
+                if force || self.tree.get_value(nid).is_none() {
+                    let zero = Value::Num(0.0);
+                    let v = args.get(1).unwrap_or(&zero);
+                    let pv = match sarg(2) {
+                        Some(t) => to_prop(v).coerce(&t),
+                        None => to_prop(v),
+                    };
+                    self.tree.set_node_value(nid, pv);
                 }
                 Ok(Value::ghost(NODE_TAG, nid as u64))
             }
@@ -1390,6 +1506,10 @@ impl fg_nasal::Host for FgNasalHost {
             }
             "md5" => Ok(Value::str("00000000000000000000000000000000")),
             "maketimestamp" => Ok(Value::Nil),
+            // `f_geodinfo`: `[elevation_m, material]` or **nil** when the terrain
+            // cannot answer — FG's own answer before the tile is loaded. No
+            // terrain query behind the host yet, so this is the honest one.
+            "geodinfo" => Ok(Value::Nil),
             // ---------------- math ----------------
             math if math.starts_with("math.") => Ok(math_call(math, args)),
             // Un metodo Canvas/Element che non disegniamo **non ferma lo
@@ -1476,6 +1596,8 @@ impl fg_nasal::Host for FgNasalHost {
         let mut changes = self.tree.drain_changes();
         self.written
             .extend(changes.iter().map(|c| (c.path.clone(), c.value.clone())));
+        // …e li si offre anche ai listener: comando **e** evento (C160).
+        changes.extend(std::mem::take(&mut self.notify));
         changes.extend(std::mem::take(&mut self.external_changes));
         let mut n = self.queue_listeners(changes);
         n += self.queue_due_timers(dt);
@@ -1727,6 +1849,13 @@ impl NasalRuntime {
     pub fn new(search: Vec<PathBuf>) -> Self {
         let mut host = FgNasalHost::new();
         host.search = search.clone();
+        // FG publishes its own root at startup (`fg_props.cxx`:
+        // `fgSetString("/sim/fg-root", …)`), and the vendored `modules.nas`
+        // concatenates it: without the node it dies on `nil` in a string context
+        // before defining anything (C164). Empty = "not configured"; a viewer
+        // replaces it with the real fgdata path before the aircraft's scripts.
+        host.tree
+            .set("/sim/fg-root", fg_props::PropValue::String("".into()));
         let mut it = Interp::new();
         host.install(&mut it);
         it.set_host(Box::new(host));
@@ -1974,7 +2103,9 @@ impl NasalRuntime {
     /// questo drena solo ciò che resta in coda da altre scritture.
     pub fn discard_pending_changes(&mut self) {
         self.with_host(|_, host| {
-            host.tree.drain_changes();
+            // Non comandi, ma i listener li devono vedere (C160).
+            let dropped = host.tree.drain_changes();
+            host.notify.extend(dropped);
         });
     }
 
@@ -1985,12 +2116,11 @@ impl NasalRuntime {
             // Le scritture fatte dalle callback (timer, listener) avvengono
             // **dopo** l'ultimo `tick`: la coda va svuotata qui, altrimenti si
             // vedrebbe solo ciò che è stato scritto prima delle callback.
-            host.written.extend(
-                host.tree
-                    .drain_changes()
-                    .into_iter()
-                    .map(|c| (c.path, c.value)),
-            );
+            let changes = host.tree.drain_changes();
+            host.written
+                .extend(changes.iter().map(|c| (c.path.clone(), c.value.clone())));
+            // Comandi, ma in attesa del loro giro di listener (C160).
+            host.notify.extend(changes);
             std::mem::take(&mut host.written)
         })
     }
@@ -2289,7 +2419,9 @@ impl NasalRuntime {
             // become commands on the way back (C155).
             let own = host.tree.drain_changes();
             host.written
-                .extend(own.into_iter().map(|c| (c.path, c.value)));
+                .extend(own.iter().map(|c| (c.path.clone(), c.value.clone())));
+            // …and they still wake the listeners (C160).
+            host.notify.extend(own);
             for (path, value) in pairs {
                 host.tree.set(&path, value);
             }
@@ -2325,6 +2457,16 @@ impl NasalRuntime {
 pub const SCRIPT_ROOTS: &[&str] = &[
     "/sim",
     "/fdm",
+    // FG's own state group: `/orientation/*-deg`, `/position/*`, `/velocities/*`
+    // and `/accelerations/*`. The aircraft's scripts read them as much as the
+    // animations do (`ambient_data.nas` takes the heading from
+    // `/orientation/heading-deg`, the accelerometer gauge from
+    // `/accelerations/pilot-gdamped`), and a `nil` there stops the whole
+    // callback (C161).
+    "/orientation",
+    "/position",
+    "/velocities",
+    "/accelerations",
     "/controls",
     "/engines",
     "/systems",
@@ -2459,6 +2601,15 @@ const GLOBAL_LIBRARY: &[LibraryFile] = &[
         name: "geo.nas",
         src: include_str!("../../../assets/nasal/geo.nas"),
         module: Some("geo"),
+    },
+    // `modules.nas`: the aircraft's **module loader** (`load_modules.nas`) needs
+    // `modules.Module` to load `Nasal/autopilot/pilot_assistant.nas` on demand —
+    // that is how the G91's pilot assistant is compiled in, and without it the
+    // whole loader file stopped at its first line (C164).
+    LibraryFile {
+        name: "modules.nas",
+        src: include_str!("../../../assets/nasal/modules.nas"),
+        module: Some("modules"),
     },
 ];
 
@@ -2637,4 +2788,8 @@ pub fn startup(root: &Path) -> Option<(NasalRuntime, PathBuf)> {
 
 #[cfg(test)]
 #[path = "nasal_host_tests.rs"]
-mod tests;
+pub(super) mod tests;
+
+#[cfg(test)]
+#[path = "nasal_host_events_tests.rs"]
+mod events_tests;
