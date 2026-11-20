@@ -78,6 +78,10 @@ pub struct Physics<'a> {
     pub fg: Option<&'a FgSender>,
     /// Channel to the stand-alone JSBSim thread.
     pub fdm: Option<&'a FdmSender>,
+    /// The FG-side roots the model **reads** (`/controls`, `/gear`, …): a click
+    /// on a control that writes one of them must reach the physics, not just the
+    /// tree (C162).
+    pub roots: &'a [String],
 }
 
 /// Keyboard modifiers that change what a control does.
@@ -193,8 +197,19 @@ impl<'a> Runner<'a> {
             return;
         };
         let path = fg_scene::props::normalize_path(path);
-        let Some(tail) = path.strip_prefix("/fdm/jsbsim/") else {
-            return;
+        // `/fdm/jsbsim/…` under the FDM's own name, a root the model reads
+        // (`/controls/gear/…`) as the absolute path it wrote (C162).
+        let tail = match path.strip_prefix("/fdm/jsbsim/") {
+            Some(tail) => tail,
+            None if self
+                .physics
+                .roots
+                .iter()
+                .any(|root| path.starts_with(root.as_str())) =>
+            {
+                path.as_str()
+            }
+            None => return,
         };
         let value = self
             .nasal

@@ -254,6 +254,13 @@ impl Loop {
             Payload::Complete => self.props = accepted.into_iter().collect(),
         }
         if let Some(state) = pump.state {
+            // FG publishes its own state into the tree after every step
+            // (`FGInterface`); with a stand-alone FDM only the state packet
+            // carries it, so the group is written here — `/orientation/*` is what
+            // the aircraft's scripts read (C161).
+            for (path, value) in state.fg_props() {
+                self.props.insert(path, PropValue::Number(value));
+            }
             self.packets += pump.states.max(1) as u32;
             if self.packets_at.elapsed() >= Duration::from_secs(1) {
                 log::debug!("FDM: {} packets/s", self.packets);
@@ -440,11 +447,23 @@ mod tests {
         let Step::Send(first) = state.step(&mut link, &rx) else {
             panic!("primo passo senza snapshot");
         };
-        assert_eq!(first.props.len(), 1);
+        // Dallo stato il loop pubblica anche il gruppo di FG (`/orientation/*`,
+        // `/position/*`, `/velocities/*`, C161): qui conta il delta.
+        assert_eq!(first.props.get("/a"), Some(&PropValue::Number(1.0)));
+        assert_eq!(
+            first.props.get("/orientation/heading-deg"),
+            Some(&PropValue::Number(0.0)),
+            "lo stato è pubblicato con i nomi di FG"
+        );
         let Step::Send(second) = state.step(&mut link, &rx) else {
             panic!("secondo passo senza snapshot");
         };
-        assert_eq!(second.props.len(), 2, "il delta si accumula");
+        assert_eq!(second.props.get("/a"), Some(&PropValue::Number(1.0)));
+        assert_eq!(
+            second.props.get("/b"),
+            Some(&PropValue::Number(2.0)),
+            "il delta si accumula"
+        );
 
         // A complete payload replaces the accumulator: a removed property must
         // not linger.
@@ -480,7 +499,11 @@ mod tests {
         let Step::Send(second) = state.step(&mut full, &rx) else {
             panic!("secondo passo completo");
         };
-        assert_eq!(second.props.len(), 1, "/b e' sparita con il completo");
+        assert!(
+            !second.props.contains_key("/b"),
+            "/b e' sparita con il completo"
+        );
+        assert_eq!(second.props.get("/a"), Some(&PropValue::Number(1.0)));
     }
 
     #[test]

@@ -52,30 +52,32 @@ impl JsbsimLink {
     }
 
     /// FlightGear's glue copies the engine state onto `/engines/engine[i]/…`
-    /// after every step (`FGJSBsim::Run()`) and the aircraft's own tables read
-    /// it back, some with an absolute path (`ORPHEUS_MK_803.xml` drives its
-    /// spool-up from `/engines/engine[0]/n1|n2`). A stand-alone JSBSim publishes
-    /// the same numbers as `propulsion/engine[i]/…`, so they are mirrored here.
-    fn mirror_engine(&mut self, path: &str, value: f64) {
-        let Some((target, scale)) = crate::jsbsim::engine_mirror_target(path) else {
-            return;
-        };
-        let value = value * scale;
-        if self
+    /// after every step (`FGJSBsim::Run()`): the aircraft reads it **in the
+    /// tree**, and a model's own tables read it with an absolute path inside the
+    /// FDM (`ORPHEUS_MK_803.xml` drives its spool-up from `/engines/engine[0]/n1|n2`).
+    /// A stand-alone JSBSim publishes the same numbers as
+    /// `propulsion/engine[i]/…`, so both sides are written here.
+    ///
+    /// Returns the tree entry to publish (FG's half of the copy); the FDM's own
+    /// node is written on the control socket and only when the value moved
+    /// (C155: a parked aircraft costs no traffic).
+    fn mirror_engine(&mut self, path: &str, value: f64) -> Option<(String, f64)> {
+        let (target, value) = crate::jsbsim::engine_mirror_value(path, value)?;
+        let moved = !self
             .mirrored
             .get(&target)
-            .is_some_and(|old| (*old - value).abs() <= 1e-9)
-        {
-            return;
-        }
-        // The target is an **absolute** path: those nodes live at the JSBSim
-        // tree root, outside `/fdm/jsbsim`, which is where the seed created them.
-        match self.fdm.set_nowait(&target, value) {
-            Ok(()) => {
-                self.mirrored.insert(target, value);
+            .is_some_and(|old| (*old - value).abs() <= 1e-9);
+        if moved {
+            // The target is an **absolute** path: those nodes live at the JSBSim
+            // tree root, outside `/fdm/jsbsim`, which is where the seed created them.
+            match self.fdm.set_nowait(&target, value) {
+                Ok(()) => {
+                    self.mirrored.insert(target.clone(), value);
+                }
+                Err(e) => log::warn!("FDM: engine mirror {target}: {e}"),
             }
-            Err(e) => log::warn!("FDM: engine mirror {target}: {e}"),
         }
+        Some((target, value))
     }
 }
 
@@ -146,7 +148,9 @@ impl SimLink for JsbsimLink {
                     let Some((path, value)) = parse_reply(&line) else {
                         continue;
                     };
-                    self.mirror_engine(path, value);
+                    if let Some(entry) = self.mirror_engine(path, value) {
+                        answers.push(entry);
+                    }
                     answers.push((native_path(path), value));
                 }
                 Ok(None) => break,
@@ -163,7 +167,11 @@ impl SimLink for JsbsimLink {
             .map_err(|e| log_fatal(e, "stream CSV"))?;
         let mut updates = Vec::with_capacity(values.len());
         for (path, value) in values {
-            self.mirror_engine(&path, value);
+            // FG's engine copy first: the tree entry is FG's half of it, and the
+            // `/fdm/jsbsim/…` one below is JSBSim's own spelling of the value.
+            if let Some((target, mirrored)) = self.mirror_engine(&path, value) {
+                updates.push((target, PropValue::Number(mirrored)));
+            }
             updates.push((native_path(&path), PropValue::Number(value)));
         }
 

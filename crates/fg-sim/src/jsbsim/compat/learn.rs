@@ -11,7 +11,14 @@
 //! `/engines/engine[0]/n1` and the PHI instrument paths; the MD-11 asks for 119.
 //! One round costs one JSBSim launch (~0.25 s).
 //!
-//! Verified by: `reads_the_missing_property_from_the_log`.
+//! One thing this loop must **not** learn: the names of our own `<output>`
+//! requests. JSBSim validates them while loading and drops the ones it does not
+//! have with "No property by the name … has been defined", a sentence that reads
+//! exactly like a missing seed (C158). Seeding those would create hundreds of
+//! nodes the model never wanted, so [`without_our_outputs`] takes them out.
+//!
+//! Verified by: `reads_the_missing_property_from_the_log`,
+//! `our_own_output_requests_are_not_learned`.
 //!
 //! Removal condition: `docs/backlog.md` §3 (FG's Nasal creates those properties)
 //! or in-process physics sharing FG's tree (ADR 0002).
@@ -43,7 +50,7 @@ pub(crate) fn start_with_learning(cfg: &Config, timeout: Duration) -> anyhow::Re
         anyhow::bail!("{reason}");
     }
     let learned = read_learned(&cfg);
-    merge_seeds(&mut cfg.seed, learned);
+    merge_learned(&mut cfg.seed, learned);
     let mut attempts = 0;
     // The property that made the previous attempt abort. JSBSim does not
     // always name the offender (a `<script>` `<set>` only throws), so if the
@@ -65,7 +72,7 @@ pub(crate) fn start_with_learning(cfg: &Config, timeout: Duration) -> anyhow::Re
                 // (looking at `root_log` missed every property and turned a
                 // learnable model into a dead FDM).
                 let log = error_log_path(&e).unwrap_or_else(|| root_log(&cfg));
-                let missing = missing_properties(&log);
+                let missing = without_our_outputs(missing_properties(&log), &cfg.stream_paths);
                 let Some(property) = missing.last().cloned() else {
                     return Err(e);
                 };
@@ -130,6 +137,25 @@ pub(crate) fn start_with_learning(cfg: &Config, timeout: Duration) -> anyhow::Re
     }
 }
 
+/// Drop the names we asked JSBSim to **stream** from the missing ones: a
+/// property it cannot resolve as an `<output>` is reported like a missing seed,
+/// but seeding it would create a node the model does not have (C158).
+///
+/// `requested` are JSBSim-relative (`systems/canopy/position`), the scraped names
+/// absolute (`/systems/canopy/position`); both forms are compared.
+fn without_our_outputs(missing: Vec<String>, requested: &[String]) -> Vec<String> {
+    missing
+        .into_iter()
+        .filter(|path| {
+            let relative = path.strip_prefix('/').unwrap_or(path);
+            !requested.iter().any(|r| {
+                let r = r.strip_prefix('/').unwrap_or(r);
+                r == relative
+            })
+        })
+        .collect()
+}
+
 /// How many times the seed discovery may add a property before giving up.
 const MAX_SEED_ATTEMPTS: usize = 400;
 
@@ -148,6 +174,23 @@ fn merge_seeds(seed: &mut Vec<(String, f64)>, more: Vec<(String, f64)>) {
         match seed.iter_mut().find(|(p, _)| *p == path) {
             Some(slot) => slot.1 = value,
             None => seed.push((path, value)),
+        }
+    }
+    seed.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// The cached list fills the **gaps only**.
+///
+/// What we compute ourselves — the model's own defaults, and the FG-side state of
+/// the initial condition — is authoritative; the cache is a guess from past runs.
+/// A `/controls/gear/gear-down=0` learned in a session where the gear was up
+/// lowered nothing and, worse, *shadowed* the parked state, so JSBSim kept
+/// `context/gears/on-ground = 0` and the aircraft's take-off automation refused
+/// to start (C163).
+fn merge_learned(seed: &mut Vec<(String, f64)>, learned: Vec<(String, f64)>) {
+    for (path, value) in learned {
+        if !seed.iter().any(|(p, _)| *p == path) {
+            seed.push((path, value));
         }
     }
     seed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -302,5 +345,36 @@ mod tests {
         std::fs::write(&log, "everything fine\n").unwrap();
         assert!(missing_properties(&log).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_learned_default_never_overrides_what_we_computed() {
+        // C163: the cache is a guess; the parked state is not.
+        let mut seed = vec![("/controls/gear/gear-down".to_string(), 1.0)];
+        merge_learned(
+            &mut seed,
+            vec![
+                ("/controls/gear/gear-down".to_string(), 0.0),
+                ("/bushkit".to_string(), 1.0),
+            ],
+        );
+        assert_eq!(seed[0], ("/bushkit".to_string(), 1.0));
+        assert!(seed.contains(&("/controls/gear/gear-down".to_string(), 1.0)));
+    }
+
+    #[test]
+    fn our_own_output_requests_are_not_learned() {
+        // JSBSim reports an `<output>` property it cannot resolve exactly like a
+        // missing seed; only the seed has to be learned (C158).
+        let missing = vec![
+            "/systems/canopy/position".to_string(),
+            "/systems/autopilot/gui/airport_radar".to_string(),
+            "/bushkit".to_string(),
+        ];
+        let requested = vec![
+            "systems/canopy/position".to_string(),
+            "systems/autopilot/gui/airport_radar".to_string(),
+        ];
+        assert_eq!(without_our_outputs(missing, &requested), vec!["/bushkit"]);
     }
 }

@@ -14,7 +14,6 @@ use fg_scene::Scene;
 use fg_scene::props::{PropMap, PropValue, get_number, get_text};
 use glam::{Mat4, Vec3};
 
-mod ab_camera;
 mod api;
 mod declarations;
 mod fdm_paths;
@@ -523,6 +522,37 @@ fn main() -> anyhow::Result<()> {
                         decl.values.len()
                     );
                 }
+                // **FG's own state, before the scripts** — same reason as the
+                // declarations above: at startup the FDM publishes
+                // `/orientation|position|velocities/…` and the accelerations, and
+                // the aircraft's *initial* listeners read them.
+                // `accelerometer.nas` does `setprop(max, getprop(
+                // "accelerations/pilot-gdamped"))` on its very first run: with
+                // `nil` that *clears* the node (`setprop(p, nil)` =
+                // `clearValue()`), and its timer then died on `nil` at every tick
+                // (C161).
+                let (lat, lon, alt, hdg, _, _) = args
+                    .at
+                    .as_deref()
+                    .and_then(|at| parse_at6(at).ok())
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+                let parked = declarations::fg_state(lat, lon, alt, hdg, &root);
+                // `/sim/fg-root`: FG publishes its own data root at startup, and
+                // the aircraft's module loader builds paths from it (C164).
+                let fg_root = fgdata
+                    .as_ref()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                rt.tree_mut(|tree| {
+                    for (path, value) in &parked {
+                        tree.set(path, value.clone());
+                    }
+                    tree.set(
+                        "/sim/fg-root",
+                        fg_props::PropValue::String(fg_root.as_str().into()),
+                    );
+                });
+                log::debug!("FG state prima degli script: {} proprietà", parked.len());
                 if !args.no_nasal {
                     // 0. moduli Nasal core di fgdata (props, globals, std, io,
                     //    modules, …): sono script veri, li esegue questo
@@ -535,8 +565,10 @@ fn main() -> anyhow::Result<()> {
                         log::debug!("Nasal core: {cran} script, {cerrs} errori");
                     }
                     let (ran, errs) = rt.run_aircraft_scripts(&set_file);
+                    // A script that fails to **load** is a mechanism that never
+                    // starts: visible, not silent (`debug` hid it for weeks).
                     for e in rt.errors.iter().take(6) {
-                        log::debug!("Nasal errore: {}", e.replace('\n', " | "));
+                        log::warn!("Nasal errore: {}", e.replace('\n', " | "));
                     }
                     log::info!(
                         "Nasal: {} listener, {} timer armati",
@@ -1171,6 +1203,16 @@ fn main() -> anyhow::Result<()> {
             .clone()
             .unwrap_or_else(|| default_aircraft_root(xml))
     });
+    let fdm_commands: Vec<String> = aircraft_dir
+        .as_deref()
+        .map(fdm_paths::nasal_fdm_written)
+        .unwrap_or_default();
+    if !fdm_commands.is_empty() {
+        log::info!(
+            "FDM: {} comandi degli script (scrivono /fdm/jsbsim/** anche dove l'FDM pubblica)",
+            fdm_commands.len()
+        );
+    }
     let fdm_paths = fdm_paths::live_paths(
         live.as_ref(),
         aircraft_dir.as_deref(),
@@ -1747,6 +1789,11 @@ fn main() -> anyhow::Result<()> {
                 live: bridge,
                 nasal,
                 fdm_outputs: fdm_paths.clone(),
+                // I comandi: ciò che gli script dell'aereo **scrivono** sotto
+                // `/fdm/jsbsim/**` deve arrivare alla fisica anche quando l'FDM
+                // pubblica lo stesso nodo (C159).
+                fdm_commands: fdm_commands.clone(),
+                fdm_roots: decl.roots.clone(),
                 props: props_tree,
                 view: aircraft_view.clone(),
                 views: views.clone(),
@@ -2026,6 +2073,7 @@ fn main() -> anyhow::Result<()> {
         let physics = interact::Physics {
             fg: replay.as_ref().map(|r| r.sender()),
             fdm: Some(&tx),
+            roots: &decl.roots,
         };
         let mut runtime = nasal.take();
         let pressed = {
@@ -2830,55 +2878,6 @@ fn seed_properties(
     // only the flags above from it, never the whole subtree.
     let mut out: Vec<(String, f64)> = values.into_iter().collect();
     out.truncate(900);
-    out
-}
-
-/// The `/fdm/jsbsim/**` paths the aircraft's **Nasal** reads, as relative JSBSim
-/// paths (`propulsion/engine/n2`, `systems/electric/bus[0]/V`, …).
-///
-/// A scan of the quoted literals in the aircraft's `.nas` files: it is the same
-/// "publish what the aircraft reads" rule the animations already follow — the
-/// difference is that a script's read is invisible to the animation plan, and a
-/// `nil` there stops a whole procedure (C153).
-fn nasal_fdm_reads(aircraft_dir: &std::path::Path) -> Vec<String> {
-    const MARK: &str = "fdm/jsbsim/";
-    let mut files = Vec::new();
-    let mut stack = vec![aircraft_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("nas") {
-                files.push(path);
-            }
-        }
-    }
-    let mut out: Vec<String> = Vec::new();
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        for (idx, _) in text.match_indices(MARK) {
-            let rest = &text[idx + MARK.len()..];
-            let end = rest
-                .find(|c: char| {
-                    !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '[' | ']' | '/' | '.'))
-                })
-                .unwrap_or(rest.len());
-            let path = rest[..end].trim_end_matches(['.', '/']).to_string();
-            if path.is_empty() || path.len() > 120 {
-                continue;
-            }
-            if !out.contains(&path) {
-                out.push(path);
-            }
-        }
-    }
-    out.truncate(256);
     out
 }
 

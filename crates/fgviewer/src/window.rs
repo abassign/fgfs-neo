@@ -248,9 +248,16 @@ pub struct WindowScene {
     /// `/fdm/jsbsim/**` properties each XML subtree draws its controls from.
     pub driven: Option<interact::Driven>,
     /// Proprietà che l'FDM **pubblica** (`fdm_paths`, senza il prefisso
-    /// `/fdm/jsbsim/`): un comando degli script su uno di questi percorsi non si
-    /// rimanda alla fisica, è un'uscita che rimbalzerebbe.
+    /// `/fdm/jsbsim/`): rispedire alla fisica il valore che ha appena mandato
+    /// sarebbe un rimbalzo (vedi [`fdm_commands`](Self::fdm_commands)).
     pub fdm_outputs: Vec<String>,
+    /// I root FG che il modello **legge** (`/controls`, `/gear`, …): una
+    /// scrittura lì viaggia al processo FDM (C162).
+    pub fdm_roots: Vec<String>,
+    /// Le proprietà che gli script dell'aereo **scrivono**
+    /// (`setprop("/fdm/jsbsim/…")`): sono comandi, e viaggiano anche quando
+    /// l'FDM le pubblica (C159).
+    pub fdm_commands: Vec<String>,
     /// Regia Nasal dell'aereo (timer + listener), se non c'è FG.
     pub nasal: Option<fg_assets::nasal_host::NasalRuntime>,
     /// Albero su cui le animazioni leggono i valori (riusato ogni frame).
@@ -486,7 +493,6 @@ pub fn run(
         session_start: Instant::now(),
         pilot_g_damped: 1.0,
         instruments: crate::instruments::Instruments::default(),
-        ab_camera: crate::ab_camera::AbCamera::default(),
         last_snapshot: None,
         contact_probe: Some(Instant::now()),
         contact_offset: 0.0,
@@ -542,8 +548,6 @@ struct App {
     pilot_g_damped: f64,
     /// Strumenti di volo (i giroscopi hanno memoria fra i frame).
     instruments: crate::instruments::Instruments,
-    /// `ab-camera`: l'automazione della camera dell'aereo, in Rust.
-    ab_camera: crate::ab_camera::AbCamera,
     /// Inizio della sessione: alimenta `/sim/time/*` (FG le aggiorna ogni frame,
     /// e gli script degli aerei le leggono: `ab-camera`, cronometri, timer).
     session_start: Instant,
@@ -616,28 +620,12 @@ impl App {
         ] {
             scene.props.set(path, fg_props::PropValue::Float(value));
         }
-        // `ab-camera`: l'automazione della camera dell'aereo (era Nasal, vedi
-        // `ab_camera.rs`). Gira **prima** di leggere gli offset, così la camera
-        // disegnata in questo frame è già quella che ha chiesto.
-        let mouse_held = !self.held.is_empty();
-        let before = self.ab_camera.phase();
-        self.ab_camera.update(&mut scene.props, dt, mouse_held);
-        let after = self.ab_camera.phase();
-        if after != before {
-            log::info!(
-                "ab-camera: fase {before} -> {after} (view {}, fov {:.0}, hdg {:.0}, pitch {:.0})",
-                scene.props.get_number("/sim/current-view/view-number", 0.0),
-                scene
-                    .props
-                    .get_number("/sim/current-view/field-of-view", 0.0),
-                scene
-                    .props
-                    .get_number("/sim/current-view/heading-offset-deg", 0.0),
-                scene
-                    .props
-                    .get_number("/sim/current-view/pitch-offset-deg", 0.0),
-            );
-        }
+        // `ab-camera` (the aircraft's own camera automation) is **the aircraft's
+        // script**, like in FG: it is driven by `setlistener` on
+        // `…/to/set-position` and a listener on `sim/time/steady-clock-sec`,
+        // which `pump` advances. A Rust port of it lived here until C160; it was
+        // a per-aircraft shortcut and it kept the script from ever seeing its own
+        // request.
         // **CTRL-V**: `/sim/current-view/view-number` sceglie la vista, come in FG.
         // Prima il numero nell'albero non muoveva la camera (la vista era fissata
         // da `--view`), quindi la regia dell'aereo poteva chiedere la cabina e
@@ -727,24 +715,19 @@ impl App {
             && let Some(tx) = scene.live.as_ref().and_then(|l| l.commands.as_ref())
         {
             // Si inoltrano solo i **comandi**: niente uscite dell'FDM (quelle
-            // le pubblica lui: rispedirgliele sarebbe un rimbalzo) e niente
-            // stringhe (lo stato di presentazione non è una grandezza fisica).
-            let outputs = &scene.fdm_outputs;
-            let mut batch: Vec<(String, f64)> = Vec::new();
-            let mut first: Option<String> = None;
-            for (path, value) in &written {
-                if matches!(value, fg_props::PropValue::String(_)) {
-                    continue;
-                }
-                let Some(tail) = path.strip_prefix("/fdm/jsbsim/") else {
-                    continue;
-                };
-                if outputs.iter().any(|o| o == tail) {
-                    continue;
-                }
-                first.get_or_insert(tail.to_string());
-                batch.push((tail.to_string(), value.as_f64()));
-            }
+            // le pubblica lui: rispedirgliele sarebbe un rimbalzo), niente
+            // stringhe (lo stato di presentazione non è una grandezza fisica) —
+            // ma un percorso che l'aereo **scrive** è un comando anche se l'FDM
+            // lo pubblica (`crate::fdm_paths::forwarded_writes`, C159).
+            let batch = crate::fdm_paths::forwarded_writes(
+                &written,
+                &scene.fdm_outputs,
+                &scene.fdm_commands,
+                &scene.fdm_roots,
+            );
+            let first = batch
+                .first()
+                .map(|(path, value)| format!("{path}={value:.3}"));
             if !batch.is_empty() {
                 // **La** prova che i comandi dell'aereo arrivano alla fisica,
                 // poche righe per procedura: resta a livello info.
@@ -978,6 +961,7 @@ impl App {
         let physics = interact::Physics {
             fg: scene.replay.as_ref().map(|r| r.sender()),
             fdm: scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+            roots: &scene.fdm_roots,
         };
         let mut runner = interact::Runner::new(&mut scene.props, &mut scene.nasal, physics);
         let pressed = interact::press(
@@ -1034,6 +1018,7 @@ impl App {
         let physics = interact::Physics {
             fg: scene.replay.as_ref().map(|r| r.sender()),
             fdm: scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+            roots: &scene.fdm_roots,
         };
         let mut runner = interact::Runner::new(&mut scene.props, &mut scene.nasal, physics);
         let mut fired = 0;
@@ -1075,6 +1060,7 @@ impl App {
         let physics = interact::Physics {
             fg: scene.replay.as_ref().map(|r| r.sender()),
             fdm: scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+            roots: &scene.fdm_roots,
         };
         let mut fired = 0;
         {
@@ -1115,6 +1101,7 @@ impl App {
         let physics = interact::Physics {
             fg: scene.replay.as_ref().map(|r| r.sender()),
             fdm: scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+            roots: &scene.fdm_roots,
         };
         let mut fired = 0;
         {
@@ -1174,6 +1161,7 @@ impl App {
         let physics = interact::Physics {
             fg: scene.replay.as_ref().map(|r| r.sender()),
             fdm: scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+            roots: &scene.fdm_roots,
         };
         let mut runner = interact::Runner::new(&mut scene.props, &mut scene.nasal, physics);
         let cursor = interact::hover(&mut runner, picker, anim.picks(), anim.knobs(), target, pos);
@@ -1486,13 +1474,19 @@ impl App {
                 let value = value.trim_matches('"');
                 let parsed = coerce_value(value, ty);
                 scene.props.set(&path, parsed.clone());
-                // Same rule as a click: JSBSim's properties go to the physics.
-                if let Some(tail) = path.strip_prefix("/fdm/jsbsim/")
+                // Same rule as a click: the FDM's properties — its own subtree and
+                // the FG-side roots its model reads (C162/C164) — go to the physics.
+                let tail = match path.strip_prefix("/fdm/jsbsim/") {
+                    Some(tail) => Some(tail.to_string()),
+                    None if scene.fdm_roots.iter().any(|r| path.starts_with(r.as_str())) => {
+                        Some(path.clone())
+                    }
+                    None => None,
+                };
+                if let Some(tail) = tail
                     && let Some(tx) = scene.live.as_ref().and_then(|l| l.commands.as_ref())
                 {
-                    if let Some(number) = Some(parsed.as_f64()) {
-                        let _ = tx.send(interact::FdmCommand::Set(tail.to_string(), number));
-                    }
+                    let _ = tx.send(interact::FdmCommand::Set(tail, parsed.as_f64()));
                 }
                 log::info!("api: set {path} = {}", parsed.as_string());
                 "ok".into()
@@ -1557,13 +1551,41 @@ impl App {
                 let physics = interact::Physics {
                     fg: scene.replay.as_ref().map(|r| r.sender()),
                     fdm: scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+                    roots: &scene.fdm_roots,
                 };
                 let mut runner = interact::Runner::new(&mut scene.props, &mut scene.nasal, physics);
                 runner.fire(&[binding], None, &[]);
                 log::info!("api: run {command}");
                 "ok".into()
             }
-            _ => "error: use set/run/get/tree".into(),
+            "eval" => {
+                // `eval <hex>`: a whole Nasal script, spaces and newlines
+                // included. A dialog button is a `nasal` binding and the line
+                // protocol cannot carry it (C164) — the launcher sends it here.
+                let Some(payload) = parts.next() else {
+                    return "error: use eval <hex>".into();
+                };
+                let Some(script) = crate::fdm_paths::from_hex(payload) else {
+                    return "error: eval: payload non esadecimale".into();
+                };
+                let binding = fg_assets::menu::Binding {
+                    command: "nasal".to_string(),
+                    args: vec![("script".to_string(), script)],
+                    values_list: Vec::new(),
+                };
+                let Some(scene) = self.scene.as_mut() else {
+                    return "error: no model".into();
+                };
+                let physics = interact::Physics {
+                    fg: scene.replay.as_ref().map(|r| r.sender()),
+                    fdm: scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+                    roots: &scene.fdm_roots,
+                };
+                let mut runner = interact::Runner::new(&mut scene.props, &mut scene.nasal, physics);
+                runner.fire(&[binding], None, &[]);
+                "ok".into()
+            }
+            _ => "error: use set/run/get/tree/eval".into(),
         }
     }
 }

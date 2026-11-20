@@ -45,6 +45,35 @@ pub struct SimState {
     pub climb_rate_fps: f64,
 }
 
+impl SimState {
+    /// What FlightGear publishes about its own state, with **FG's names**
+    /// (`/orientation/*-deg`, `/position/*`, `/velocities/*`).
+    ///
+    /// In FG the `FGInterface`/FDM glue writes this group after every step and
+    /// the aircraft reads it everywhere — `Nasal/Ambient/ambient_data.nas` takes
+    /// the sun angle from `/orientation/heading-deg|pitch-deg`, the accelerometer
+    /// gauge from `/accelerations/pilot-gdamped`. The *FG* transport already
+    /// carried these (`NetFdm::props`); a stand-alone JSBSim only sends the state
+    /// packet, so the loop has to publish the same group or `getprop` returns
+    /// `nil` and the scripts stop with "nil used in numeric context" (C161).
+    ///
+    /// Only what the state actually knows: no invented values.
+    pub fn fg_props(&self) -> Vec<(String, f64)> {
+        vec![
+            ("/orientation/heading-deg".to_string(), self.heading_deg),
+            ("/orientation/pitch-deg".to_string(), self.pitch_deg),
+            ("/orientation/roll-deg".to_string(), self.roll_deg),
+            ("/position/latitude-deg".to_string(), self.lat_deg),
+            ("/position/longitude-deg".to_string(), self.lon_deg),
+            ("/position/altitude-ft".to_string(), self.alt_m / 0.3048),
+            ("/position/altitude-agl-ft".to_string(), self.agl_m / 0.3048),
+            ("/velocities/vc-kts".to_string(), self.vcas_kt),
+            ("/velocities/climb-fps".to_string(), self.climb_rate_fps),
+            ("/gear/gear/position-norm".to_string(), self.gear_norm),
+        ]
+    }
+}
+
 /// One coherent read: position/attitude plus the animated properties.
 #[derive(Debug)]
 pub struct Snapshot {
@@ -339,5 +368,38 @@ fn flatten_props(node: &serde_json::Value, map: &mut PropMap) {
         for child in children {
             flatten_props(child, map);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_state_is_published_with_flightgears_names() {
+        // FG's `FGInterface` writes this group after every step; a stand-alone
+        // JSBSim only sends the state packet, so the loop publishes it (C161).
+        let state = SimState {
+            lat_deg: 47.2588,
+            lon_deg: 11.3309,
+            alt_m: 584.5,
+            agl_m: 1.5,
+            heading_deg: 80.0,
+            pitch_deg: 2.0,
+            roll_deg: -1.0,
+            gear_norm: 1.0,
+            flap_norm: 0.0,
+            vcas_kt: 0.0,
+            climb_rate_fps: 0.0,
+        };
+        let props: std::collections::HashMap<String, f64> = state.fg_props().into_iter().collect();
+        assert_eq!(props["/orientation/heading-deg"], 80.0);
+        assert_eq!(props["/orientation/pitch-deg"], 2.0);
+        assert_eq!(props["/orientation/roll-deg"], -1.0);
+        assert_eq!(props["/position/latitude-deg"], 47.2588);
+        // Feet, like every FG altitude.
+        assert_eq!(props["/position/altitude-ft"], 584.5 / 0.3048);
+        assert_eq!(props["/position/altitude-agl-ft"], 1.5 / 0.3048);
+        assert_eq!(props["/gear/gear/position-norm"], 1.0);
     }
 }

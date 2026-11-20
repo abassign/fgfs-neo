@@ -2412,13 +2412,24 @@ fn api_dialog_action(
         .map(|rt| rt.take_pending_dialogs())
         .unwrap_or_default();
     // Replay the same bindings on the live viewer (its tree is the one the
-    // aircraft is flying).
+    // aircraft is flying). A `nasal` binding is a whole script, so it goes
+    // hex-encoded (`eval <hex>`, C164); the line protocol would cut it at the
+    // first space.
+    let hex_encode = |text: &str| -> String { text.bytes().map(|b| format!("{b:02x}")).collect() };
     let mut live = Vec::new();
     for binding in &bindings {
-        let mut line = format!("run {}", binding.command);
-        for (k, v) in &binding.args {
-            line.push_str(&format!(" {k}={v}"));
-        }
+        // A `nasal` binding is a whole script: the line protocol would cut it at
+        // the first space, so it travels hex-encoded (`eval <hex>`, C164).
+        let line = match (binding.command.as_str(), binding.arg("script")) {
+            ("nasal", Some(script)) => format!("eval {}", hex_encode(script)),
+            _ => {
+                let mut line = format!("run {}", binding.command);
+                for (k, v) in &binding.args {
+                    line.push_str(&format!(" {k}={v}"));
+                }
+                line
+            }
+        };
         if let Some(answer) = viewer_api(&line) {
             live.push(answer);
         }

@@ -17,7 +17,6 @@
 //! `the_jsbsim_model_is_the_aircraft_file_or_its_convention`,
 //! `the_aero_of_the_set_file_names_the_fdm_of_each_variant`.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// How many `<system file="…">` levels the declaration scan follows.
@@ -159,11 +158,11 @@ pub fn declared_properties(model_xml: &Path, systems_dirs: &[PathBuf]) -> Vec<(S
             if !NOT_A_NODE.contains(&node.tag_name().name())
                 && is_in_control_section(&node)
                 && let Some(name) = node.attribute("name")
-                // `…/gui/…` is the aircraft's **own** presentation state (the
-                // engine-start message, the panel read-outs): scripts own it and
-                // write strings into it. Seeding it as a number made every write
-                // coerce to 0, so the message never appeared (C152).
-                && !name.contains("/gui/")
+                // `…/gui/…` is **not** skipped (C161): everything declared is
+                // numeric (see `declared_property`), and the model's `/gui/` flag
+                // nodes are read by the scripts at load — `phi.nas` reads
+                // `systems/autopilot/gui/phi-heading-button-on-off` before
+                // anything writes it, and a `nil` there killed its listener.
                 && let Some(path) = full_path(name)
             {
                 values.entry(path).or_insert(0.0);
@@ -250,12 +249,10 @@ fn declared_property(node: &roxmltree::Node) -> Option<(String, f64)> {
         .filter(|p| !p.is_empty())
         .map(str::to_string)
         .or_else(|| node.text().map(str::trim).map(str::to_string))?;
-    // `…/gui/…` is the aircraft's own presentation state, written by its scripts
-    // (the engine-start message is a **string**): seeding it as a number made
-    // every write coerce to 0 (C152).
-    if declared.contains("/gui/") {
-        return None;
-    }
+    // A declaration is an `f64`: a script's **string** state is never declared
+    // (the engine-start message is created by `initNode(..., "STRING")`), so
+    // seeding a `/gui/` *number* cannot coerce it — and the model's own flags
+    // there have to exist before the scripts (C161, C152).
     let path = full_path(&declared)?;
     let raw = node.attribute("value").map(str::to_string).or_else(|| {
         node.children()
@@ -328,6 +325,73 @@ pub fn engine_count(model_xml: &Path, systems_dirs: &[PathBuf]) -> usize {
     engines
 }
 
+/// The property **roots** the model reads from outside its own subtree
+/// (`/controls`, `/gear`, `/instrumentation`, …), sorted and deduplicated.
+///
+/// FlightGear and the FDM share one tree, so a model's `<default
+/// value="/controls/gear/gear-down"/>` is a *reference* to the FG side and any
+/// write there is seen by the physics. With a stand-alone JSBSim the only
+/// channel is the control socket, so the bridge has to know which FG-side roots
+/// travel: measured on the G91, 27 `/instrumentation`, 16 `/rendering`, 10
+/// `/sim`, 10 `/controls`, plus `/position`, `/velocities`, `/orientation`,
+/// `/autopilot`. Without them the gear handle never reached the gear system and
+/// `context/gears/on-ground` stayed 0, so the take-off automation could not even
+/// start (C162).
+///
+/// Only absolute references in **element text** and `value=` are collected: the
+/// model's own relative names are its own `/fdm/jsbsim` subtree.
+pub fn referenced_roots(model_xml: &Path, systems_dirs: &[PathBuf]) -> Vec<String> {
+    let mut pending: Vec<(PathBuf, usize)> = vec![(model_xml.to_path_buf(), 0)];
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
+    let add = |text: &str, roots: &mut Vec<String>| {
+        let text = text.trim();
+        let Some(rest) = text.strip_prefix('/') else {
+            return;
+        };
+        let Some(root) = rest.split('/').next().filter(|r| !r.is_empty()) else {
+            return;
+        };
+        // JSBSim's own subtree is handled by the `/fdm/jsbsim/` prefix itself.
+        if root == "fdm" {
+            return;
+        }
+        let root = format!("/{root}");
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
+    while let Some((file, depth)) = pending.pop() {
+        if seen.contains(&file) || depth > MAX_SYSTEM_DEPTH {
+            continue;
+        }
+        seen.push(file.clone());
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(doc) = roxmltree::Document::parse(&text) else {
+            continue;
+        };
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            if let Some(value) = node.attribute("value") {
+                add(value, &mut roots);
+            }
+            if let Some(text) = node.text() {
+                add(text, &mut roots);
+            }
+            if node.has_tag_name("system")
+                && let Some(name) = node.attribute("file")
+                && depth < MAX_SYSTEM_DEPTH
+                && let Some(path) = find_system(name, &file, systems_dirs)
+            {
+                pending.push((path, depth + 1));
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
 /// `<system file="X">` -> the file JSBSim loads: next to the including model,
 /// then in its `Systems/`, then in the shared ones.
 fn find_system(name: &str, from: &Path, systems_dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -345,74 +409,49 @@ fn find_system(name: &str, from: &Path, systems_dirs: &[PathBuf]) -> Option<Path
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Keep only the paths the model itself declares, and say how many it dropped.
-///
-/// Callers build the list of properties to stream from the **animations and the
-/// aircraft's scripts**, which between them touch plenty of nodes that the model
-/// does not own: the G91's `Nasal/load_modules.nas` creates
-/// `systems/autopilot/landing-PID-ki` with `props.globals.initNode`, and the
-/// autopilot writes it every frame. Measured 2026-11-20: of 517 paths the G91
-/// needs, 135 are script-owned and 58 of the 77 names JSBSim complained about
-/// appear **nowhere** in its XML.
-///
-/// This matters because JSBSim validates every `<output>` property **while
-/// loading the model**, before any `--property` seed can exist: one path it
-/// cannot resolve aborts the FDM, and the seed discovery then spends its time
-/// on a property the model never wanted. Asking only for what the model
-/// declares is the difference between "the G91 cannot run on its own" and "it
-/// starts on the first try".
-///
-/// `declared` is [`declared_properties`] as a map; `paths` are JSBSim-relative
-/// (`fcs/flap-pos-deg`) or absolute (`/engines/engine[0]/n1`).
-pub fn keep_declared(declared: &BTreeMap<String, f64>, paths: &mut Vec<String>) -> usize {
-    let asked = paths.len();
-    paths.retain(|path| {
-        declared.contains_key(path) || declared.contains_key(&format!("/fdm/jsbsim/{path}"))
-    });
-    let dropped = asked - paths.len();
-    if dropped > 0 {
-        log::info!(
-            "FDM: {asked} properties asked; {} are declared by the model, {dropped} are \
-             script-owned (not requested from the FDM)",
-            paths.len()
-        );
-    }
-    dropped
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::jsbsim::test_support::temp_dir;
 
     #[test]
-    fn only_the_declared_paths_are_asked_of_the_fdm() {
-        // A model with two of the model's own nodes and one script-owned name
-        // (the G91's autopilot case): asking the FDM for the script's node
-        // aborts its load, so it must not travel.
-        let declared: std::collections::BTreeMap<String, f64> = [
-            ("/fdm/jsbsim/fcs/flap-pos-deg".to_string(), 0.0),
-            ("/engines/engine[0]/n1".to_string(), 0.0),
-        ]
-        .into_iter()
-        .collect();
-        let mut asked = vec![
-            "fcs/flap-pos-deg".to_string(),
-            "systems/autopilot/landing-PID-ki".to_string(),
-            "/engines/engine[0]/n1".to_string(),
-        ];
-        assert_eq!(keep_declared(&declared, &mut asked), 1);
+    fn the_roots_the_model_reads_on_the_fg_side_are_found() {
+        // C162: the model references FG-side properties (`/controls/gear/…`) and
+        // those writes have to travel to the FDM child process.
+        let dir = temp_dir("roots");
+        let systems = dir.join("Systems");
+        std::fs::create_dir_all(&systems).unwrap();
+        std::fs::write(
+            dir.join("AC-JSBSim.xml"),
+            r#"<fdm_config name="AC">
+                 <system file="AC-gear"/>
+                 <flight_control name="fcs/x">
+                   <switch name="fcs/y">
+                     <default value="/controls/gear/gear-down"/>
+                     <test logic="AND" value="1">systems/gear/down == 1</test>
+                   </switch>
+                 </flight_control>
+               </fdm_config>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            systems.join("AC-gear.xml"),
+            r#"<system name="gear">
+                 <channel name="c">
+                   <lag_filter name="systems/gear/lag">
+                     <input>/instrumentation/altimeter/indicated-altitude-ft</input>
+                   </lag_filter>
+                   <output>/fdm/whatever</output>
+                 </channel>
+               </system>"#,
+        )
+        .unwrap();
+        let roots = referenced_roots(&dir.join("AC-JSBSim.xml"), &[systems]);
         assert_eq!(
-            asked,
-            vec![
-                "fcs/flap-pos-deg".to_string(),
-                "/engines/engine[0]/n1".to_string()
-            ]
+            roots,
+            vec!["/controls".to_string(), "/instrumentation".to_string()]
         );
-        // Nothing declared: nothing asked (and no panic).
-        let mut none = vec!["fcs/flap-pos-deg".to_string()];
-        assert_eq!(keep_declared(&Default::default(), &mut none), 1);
-        assert!(none.is_empty());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

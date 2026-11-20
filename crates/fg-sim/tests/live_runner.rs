@@ -88,7 +88,23 @@ fn snapshots_arrive_and_the_thread_ends_with_the_link() {
         "la proprietà del primo passo è sparita: {:?}",
         seen[1].props.keys().collect::<Vec<_>>()
     );
-    assert_eq!(seen[1].props.len(), 2);
+    // Dallo stato il loop pubblica anche il gruppo di FG (`/orientation/*`,
+    // `/position/*`, `/velocities/*`, C161), quindi il totale non è più 2: il
+    // contract è che le due proprietà del ciclo ci siano.
+    assert_eq!(
+        seen[1].props.get("/fdm/jsbsim/fcs/flap-pos-deg"),
+        Some(&fg_scene::props::PropValue::Number(3.0))
+    );
+    assert_eq!(
+        seen[1].props.get("/fdm/jsbsim/fcs/flap-cmd-norm"),
+        Some(&fg_scene::props::PropValue::Number(1.0)),
+        "il clic è nel delta in modo ottimistico"
+    );
+    assert_eq!(
+        seen[1].props.get("/orientation/heading-deg"),
+        Some(&fg_scene::props::PropValue::Number(80.0)),
+        "lo stato di FG è nel delta"
+    );
     assert_eq!(seen[1].state.alt_m, 585.0);
 }
 

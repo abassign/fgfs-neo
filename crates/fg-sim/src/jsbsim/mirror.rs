@@ -79,6 +79,18 @@ pub fn engine_mirror_target(path: &str) -> Option<(String, f64)> {
     Some((format!("/engines/engine[{index}]/{target}"), *scale))
 }
 
+/// The tree entry a streamed JSBSim value produces on FG's side, already scaled
+/// (`propulsion/engine[0]/fuel-flow-rate-pps`, 0.17 -> `/engines/engine[0]/fuel-flow_pph`, 612).
+///
+/// FG's glue does the same copy in `FGJSBsim::Run()`, so the tree gets the value
+/// the aircraft reads; the FDM's own `/engines/…` node gets the *same* number,
+/// because a model's tables read it with an absolute path (JS-05). One function,
+/// one scaling: the two cannot drift.
+pub fn engine_mirror_value(path: &str, value: f64) -> Option<(String, f64)> {
+    let (target, scale) = engine_mirror_target(path)?;
+    Some((target, value * scale))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +116,25 @@ mod tests {
         assert_eq!(engine_mirror_target("propulsion/engine/n1"), None);
         assert_eq!(engine_mirror_target("systems/canopy/position"), None);
         assert_eq!(engine_mirror_target("propulsion/engine[0]/nope"), None);
+    }
+
+    #[test]
+    fn the_mirrored_value_is_scaled_once_for_both_sides() {
+        // The tree entry and the FDM node carry the same number: the pps -> pph
+        // factor is applied here, not at one of the two write sites.
+        assert_eq!(
+            engine_mirror_value("propulsion/engine[0]/fuel-flow-rate-pps", 0.1687531),
+            Some((
+                "/engines/engine[0]/fuel-flow_pph".to_string(),
+                0.1687531 * 3600.0
+            ))
+        );
+        assert_eq!(
+            engine_mirror_value("propulsion/engine[0]/n1", 40.0),
+            Some(("/engines/engine[0]/n1".to_string(), 40.0))
+        );
+        assert_eq!(engine_mirror_value("fcs/flap-pos-deg", 1.0), None);
+        // The factor is applied exactly once: pps -> pph is 3600.
     }
 
     #[test]
