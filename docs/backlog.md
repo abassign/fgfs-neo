@@ -57,3 +57,33 @@ Open:
 
 `--only`/`--only-object` work for a known suspect; with ~2,750 meshes a browser
 is needed (JSON index + local page + thumbnails). See `docs/debug-parts.md`.
+
+## 3. Nasal: what the G91 still needs (measured 2026-11-20)
+
+Four script errors remain on load (`Nasal: 22 script eseguiti, 4 errori`):
+
+| where | message | cause |
+|---|---|---|
+| `tacan_nav_arn_21.nas:12,25` | `getValue` on `nil` | `props.globals.getNode(path, 0)` returns `nil` for a missing node |
+| `string.nas:498` (fgdata) | `getBoolValue` on `nil` | the `initial` call of `setlistener` passes `nil` |
+| `phi.nas:573` | nil in numeric context | the PHI properties the FDM has not published (see §4) |
+| `LEMIR14.nas:223`, `load_modules.nas:142`, `SFOM_83A_01.nas:37`, `tyresmoke.nas:3` | `undefined symbol: DelayTime` / `modules`, `No such member: dump`, `tyresmoke_system` not a hash | fgdata/aircraft helpers the host does not provide yet |
+
+Two of them are a divergence from FlightGear and the fix is known:
+`props.Node` in FG wraps a possibly **null** `SGPropertyNode*`, so
+`getNode("missing", 0)` yields a handle whose reads are `nil`/0
+(`Scripting/nasal-props.cxx`, `f_getNode` → `propNodeGhostCreate(…, NULL)`), and
+`setlistener(path, cb, initial=1)` calls `cb` with the node
+(`Nasal/props.nas`: `props.globals.getNode(path, 1)`).
+
+**Blocker found while implementing them**: as soon as those callbacks succeed,
+the run hangs inside `set_livery.nas:783` → `getActiveData()` → `createCanvas()`
+(traced with a per-callback trace: 24 callbacks fired, the last one starts
+`set_livery.nas:783`, nothing after). With the current behaviour the same
+listener raises earlier and the run finishes, which is why the gap never showed.
+So: fix the two, then find what the livery chain waits for — most likely the
+canvas emulation answering a property the script polls, or a `while` on a value
+the host never sets.
+
+Until then the G91 keeps its animation tree with 4 script errors, and the
+stand-alone FDM cannot start from its scripts (§4).
