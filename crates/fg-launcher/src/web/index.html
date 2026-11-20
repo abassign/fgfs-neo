@@ -1040,7 +1040,12 @@ async function withBuild(endpoint, body, attempt = 0) {
 }
 
 $('btn-ab').onclick = () => withBuild('/api/ab', { tile: $('tile').value, fg_host: $('fghost').value });
-$('btn-fg').onclick = () => post('/api/fg', { aircraft: $('aircraft').value, fg_host: $('fghost').value });
+$('btn-fg').onclick = async () => {
+  const data = await post('/api/fg', { aircraft: $('aircraft').value, fg_host: $('fghost').value });
+  // "Already there" is not a failure: the launcher uses that FlightGear
+  // (the one it started, or one left listening after a restart).
+  if (data.note) notice(data.note);
+};
 $('btn-stop-render').onclick = async () => {
   $('btn-stop-render').disabled = true;
   const data = await post('/api/stop?what=job');

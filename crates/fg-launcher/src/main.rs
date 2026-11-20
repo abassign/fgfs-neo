@@ -1410,18 +1410,37 @@ fn api_fg(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
     } else {
         serde_json::from_slice(body).context("JSON della richiesta")?
     };
+    let host = value
+        .get("fg_host")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:8080")
+        .to_string();
+    // "Already there" is not an error: the renderer only needs an httpd to talk
+    // to. Two cases, both handled by using it — our own child (the launcher is
+    // tracking it) and somebody else's FlightGear on that port, which is what a
+    // launcher restart leaves behind.
     if sh.fg_running() {
-        bail!("FlightGear risulta già avviato (premi Stop)");
+        sh.log_line("FlightGear è già avviato da questo launcher: lo uso");
+        return Ok(json!({
+            "ok": true,
+            "already": true,
+            "note": "FlightGear è già avviato: lo uso (Stop per chiuderlo)",
+        }));
+    }
+    if port_open(&host) {
+        sh.log_line(&format!("FlightGear è già in ascolto su {host}: lo uso"));
+        return Ok(json!({
+            "ok": true,
+            "already": true,
+            "external": true,
+            "note": format!("FlightGear è già in ascolto su {host}: uso quello"),
+        }));
     }
     let script = sh.root.join("run_fgfs.sh");
     if !script.is_file() {
         bail!("run_fgfs.sh non trovato: {}", script.display());
     }
-    let host = value
-        .get("fg_host")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("127.0.0.1:8080");
     let port = host.rsplit(':').next().unwrap_or("8080");
     let mut cmd = Command::new("bash");
     cmd.arg(&script)
@@ -3148,6 +3167,16 @@ const RENDERER_SOURCES: &[&str] = &[
 ///
 /// A stat per file (~100 files, a few ms): asked by `/api/run`, `/api/ab` and by
 /// `/api/state` (which the page reads once a second), so it stays cheap.
+/// Is something already serving on `host:port` (FlightGear's httpd)?
+fn port_open(host: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let timeout = std::time::Duration::from_millis(400);
+    host.to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .is_some_and(|addr| std::net::TcpStream::connect_timeout(&addr, timeout).is_ok())
+}
+
 /// Why the renderer binary must be (re)built, if it must.
 ///
 /// Two cases, one answer: there is no binary yet (fresh checkout, `target/`
@@ -3507,6 +3536,20 @@ mod tests {
             .expect("file parziale");
         assert!(memory.options.expect("options").physics, "default true");
         assert_eq!(memory.version, memory_version());
+    }
+
+    /// "FlightGear may already be there": the launcher must use it, not fail.
+    #[test]
+    fn an_open_port_means_flightgear_is_there() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("porta libera");
+        let addr = listener.local_addr().expect("indirizzo");
+        assert!(
+            port_open(&addr.to_string()),
+            "il listener accetta connessioni"
+        );
+        drop(listener);
+        assert!(!port_open(&addr.to_string()), "chiusa: nessuno in ascolto");
+        assert!(!port_open("127.0.0.1:1"), "porta senza servizi");
     }
 
     #[test]
