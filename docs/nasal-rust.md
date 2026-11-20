@@ -337,6 +337,23 @@ il membro `normpath` proprio quando `io.include` lo usa. Quel membro lo definisc
 nostro caso. Il default resta `module` (meno errori) e l'A/B resta disponibile
 con l'ambiente, per rifarlo identico dopo la correzione.
 
+### 2.f.b L'anello di trace (lo strumento che mancava)
+
+Un errore Nasal dice *dove*, non *come*: «non-scalar in string context» in una
+funzione con tre `~` non basta. `Interp` tiene ora un **anello delle ultime 64
+istruzioni** (`trace_on(bool)` / `trace_tail()`), spento di default (un test su
+`Option` per istruzione), e l'host lo accende quando il log è a `trace` e lo
+stampa per il modulo fallito. `fg-nasal` continua a non dipendere da `log`.
+
+Serve anche a vedere dove si è fermato uno script con `RUST_LOG=…=trace`:
+```
+Nasal trace aircraft: props.nas:436 -> props.nas:13 -> props.nas:351 -> … -> props.nas:450
+Nasal trace modules:  modules.nas:346 -> io.nas:45 -> io.nas:26 -> … -> io.nas:46
+```
+Cioè: i due errori rimasti passano da `props.nas` (il `props.Node` di fgdata) e
+da `io.subdirectories` — non da `aircraft.nas` stesso. È l'informazione che
+mancava per chiudere i due casi.
+
 ### 2.g Il numero di mesh è una misura (e un falso allarme utile)
 
 Durante i test la scena del G91 è passata da 1 760 a 3 223 mesh. Attribuito:

@@ -3,10 +3,10 @@
 crates/fg-assets/src/ac3d.rs 806
 crates/fg-assets/src/anim.rs 2366
 crates/fg-assets/src/live.rs 1179
-crates/fg-assets/src/nasal_host.rs 2600
+crates/fg-assets/src/nasal_host.rs 2620
 crates/fg-launcher/src/main.rs 3754
 crates/fg-nasal/src/builtins.rs 897
-crates/fg-nasal/src/interp.rs 1538
+crates/fg-nasal/src/interp.rs 1564
 crates/fg-nasal/src/parser.rs 1061
 crates/fg-nasal/src/value.rs 725
 crates/fg-props/src/lib.rs 821

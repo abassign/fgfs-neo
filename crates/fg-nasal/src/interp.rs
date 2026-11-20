@@ -159,6 +159,12 @@ pub struct Interp {
     /// Pila delle chiamate: `(sorgente, riga del punto di chiamata)`, usata da
     /// `caller()` come in `lib.c`.
     frames: Vec<CallFrame>,
+    /// Anello delle ultime istruzioni eseguite (`(sorgente, riga)`), **spento di
+    /// default**: si accende con [`Interp::trace_on`] e serve a dire *dove* si è
+    /// fermato uno script quando la sola riga dell'errore non basta. Qui non si
+    /// logga niente (questo crate non dipende da `log`): il buffer lo legge chi
+    /// ha i log, cioè l'host.
+    trace: Option<Vec<(Rc<str>, u32)>>,
 }
 
 /// Stato che i binding FG (proprietà, timer) possono usare.
@@ -193,6 +199,7 @@ impl Interp {
             app: None,
             include_errors: Vec::new(),
             frames: Vec::new(),
+            trace: None,
         };
         builtins::install(&mut it);
         it
@@ -454,6 +461,15 @@ impl Interp {
     fn exec_block(&mut self, stmts: &[Stmt], env: &Env) -> Result<Flow> {
         let mut last = Value::Nil;
         for st in stmts {
+            if let Some(buf) = &mut self.trace {
+                // Spento di default (`Interp::trace_on`): quando è acceso, una
+                // voce per istruzione e un tetto di 64 bastano a ricostruire il
+                // percorso che ha portato all'errore.
+                if buf.len() >= 64 {
+                    buf.remove(0);
+                }
+                buf.push((self.src.clone(), st.line()));
+            }
             match self.exec(st, env)? {
                 Flow::Normal(v) => last = v,
                 other => return Ok(other),
@@ -1272,6 +1288,16 @@ impl Interp {
     /// Riga corrente nel sorgente in esecuzione.
     pub fn source_line(&self) -> u32 {
         self.line
+    }
+
+    /// Accende/spegne l'anello di trace delle istruzioni.
+    pub fn trace_on(&mut self, on: bool) {
+        self.trace = on.then(Vec::new);
+    }
+
+    /// Le ultime istruzioni eseguite (dalla più vecchia), se il trace è acceso.
+    pub fn trace_tail(&self) -> Option<&[(Rc<str>, u32)]> {
+        self.trace.as_deref()
     }
 
     pub fn call_frames(&self) -> &[CallFrame] {

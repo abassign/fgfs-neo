@@ -2018,7 +2018,27 @@ impl NasalRuntime {
 
     /// Esegue uno script **come modulo** (`globals.<nome>` = sue variabili).
     pub fn run_module(&mut self, src: &str, name: &str, module: &str) {
-        if let Err(e) = self.it.run_module(src, name, module) {
+        // Con `RUST_LOG=…=trace` l'interprete tiene le ultime istruzioni: quando
+        // un modulo si ferma, la riga dell'errore spesso non basta (una `~` in
+        // una funzione dice poco), il percorso sì.
+        if log::log_enabled!(log::Level::Trace) {
+            self.it.trace_on(true);
+        }
+        let outcome = self.it.run_module(src, name, module);
+        if log::log_enabled!(log::Level::Trace)
+            && let Some(tail) = self.it.trace_tail()
+        {
+            let last: Vec<String> = tail
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .map(|(src, line)| format!("{src}:{line}"))
+                .collect();
+            log::trace!("Nasal trace {module}: {}", last.join(" -> "));
+        }
+        self.it.trace_on(false);
+        if let Err(e) = outcome {
             let msg = e.render();
             log::debug!("Nasal modulo {name}: {msg}");
             self.errors.push(msg);
