@@ -880,6 +880,9 @@ fn state_json(sh: &Shared) -> Value {
             .map(|p| p.display().to_string()),
         "stale": stale_source(&sh.renderer, &sh.fgviewer)
             .map(|p| p.display().to_string()),
+        // The page compiles on its own at load when this is set (and the build
+        // it starts is a normal job, with its log).
+        "needs_build": build_reason(&sh.renderer, &sh.fgviewer),
         // fps e intervallo medio di frame dell'ultimo render (C125).
         "render": sh.log.lock().ok().and_then(|log| {
             render_perf(&log).map(|(fps, ms)| json!({"fps": fps, "ms": ms}))
@@ -1124,15 +1127,15 @@ fn urldecode(text: &str) -> String {
 fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
     let value: Value = serde_json::from_slice(body).context("JSON della richiesta")?;
     let o = RunOpts::from_json(&value)?;
-    // Code newer than the binary: the page builds first, then calls again with
-    // `built: true` (one click for the user, C137).
+    // Code newer than the binary, or no binary at all: the page builds first,
+    // then calls again with `built: true` (one click for the user, C137).
     if !o.built
-        && let Some(source) = stale_source(&sh.renderer, &sh.fgviewer)
+        && let Some(reason) = build_reason(&sh.renderer, &sh.fgviewer)
     {
         return Ok(json!({
             "ok": false,
             "needs_build": true,
-            "source": source.display().to_string(),
+            "source": reason,
         }));
     }
     // Una finestra già aperta tiene il socket di controllo (`--api-port`): il
@@ -1200,12 +1203,6 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
     let tile = PathBuf::from(&o.tile);
     if !tile.is_file() {
         bail!("tile non trovato: {}", tile.display());
-    }
-    if !sh.fgviewer.is_file() {
-        bail!(
-            "fgviewer non compilato: {} (premi Compila)",
-            sh.fgviewer.display()
-        );
     }
     let obj = Shared::obj();
     sh.prepare(&tile, &obj)?;
@@ -1370,12 +1367,12 @@ fn api_ab(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
         .map(PathBuf::from)
         .unwrap_or_else(|| sh.tile());
     if !value.get("built").and_then(Value::as_bool).unwrap_or(false)
-        && let Some(source) = stale_source(&sh.renderer, &sh.fgviewer)
+        && let Some(reason) = build_reason(&sh.renderer, &sh.fgviewer)
     {
         return Ok(json!({
             "ok": false,
             "needs_build": true,
-            "source": source.display().to_string(),
+            "source": reason,
         }));
     }
     let script = sh.root.join("test/abshot.sh");
@@ -3151,6 +3148,20 @@ const RENDERER_SOURCES: &[&str] = &[
 ///
 /// A stat per file (~100 files, a few ms): asked by `/api/run`, `/api/ab` and by
 /// `/api/state` (which the page reads once a second), so it stays cheap.
+/// Why the renderer binary must be (re)built, if it must.
+///
+/// Two cases, one answer: there is no binary yet (fresh checkout, `target/`
+/// cleaned) or a source is newer than it. The page builds on its own and retries
+/// the action (`withBuild`), so nothing here needs a button — "premi Compila"
+/// pointed at a control that does not exist.
+fn build_reason(renderer: &Path, binary: &Path) -> Option<String> {
+    if !binary.is_file() {
+        return Some(format!("{} non compilato", binary.display()));
+    }
+    stale_source(renderer, binary)
+        .map(|source| format!("sorgenti più recenti del binario: {}", source.display()))
+}
+
 fn stale_source(renderer: &Path, binary: &Path) -> Option<PathBuf> {
     let built = mtime(binary);
     if built == UNIX_EPOCH {
@@ -3527,9 +3538,16 @@ mod tests {
             stale_source(&base, &binary).is_some(),
             "un sorgente nuovo resta vecchio qualunque altra cosa si tocchi"
         );
-        // No binary at all: "compila" is a different problem.
+        // No binary at all: still a build (before it was a dead end that told
+        // the page to press a "Compila" button which does not exist).
+        assert!(
+            build_reason(&base, &binary).is_some(),
+            "a touched source asks for a build"
+        );
         std::fs::remove_file(&binary).expect("rm");
         assert_eq!(stale_source(&base, &binary), None);
+        let reason = build_reason(&base, &binary).expect("no binary, needs a build");
+        assert!(reason.contains("non compilato"), "{reason}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

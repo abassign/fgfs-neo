@@ -1050,6 +1050,9 @@ $('btn-stop-render').onclick = async () => {
 $('btn-stop').onclick = () => post('/api/stop?what=all');
 
 let refreshBusy = false;
+/// One automatic build per page load: the state says why a build is needed
+/// (`needs_build`), the page starts it and retries nothing (the actions do).
+let autoBuildStarted = false;
 /// Stato del lavoro visto al giro precedente: serve a riconoscere la fine di un
 /// lavoro e a dire se è andata male (il log da solo non avvisa nessuno).
 let jobWasRunning = false;
@@ -1102,11 +1105,23 @@ async function refresh() {
     $('btn-stop-render').title = rendering
       ? 'chiude il render in corso e i processi che ha avviato (JSBSim)'
       : '';
-    // A stale binary has no button of its own: the tooltip of Avvia says that it
-    // will compile before starting.
-    if (!s.running && s.stale) {
-      $('btn-run').title = 'compilerà prima di partire: sorgenti più recenti (' +
-        s.stale.split('/').pop() + ')';
+    // Sources newer than the binary (or no binary at all): the page builds on its
+    // own as soon as it sees that, so there is no "Compila" button to look for.
+    // Avvia stays ready, because `/api/run` asks for the build and retries by
+    // itself (`withBuild`).
+    if (!s.running && s.needs_build) {
+      $('btn-run').title = 'compilerà prima di partire: ' + s.needs_build;
+      if (!autoBuildStarted) {
+        autoBuildStarted = true;
+        notice('compilo: ' + s.needs_build + '…');
+        post('/api/build')
+          .then(async (r) => {
+            const ok = r && !r.error && await waitJob();
+            notice(ok ? '' : 'compilazione automatica fallita: vedi il log');
+            if (ok) autoBuildStarted = false;   // a later change builds again
+          })
+          .catch(() => notice('compilazione automatica fallita: vedi il log'));
+      }
     }
     $('btn-ab').disabled = s.running;
     // A job that ended badly must not vanish: say what happened and where the
