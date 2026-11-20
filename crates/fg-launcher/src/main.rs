@@ -66,6 +66,8 @@ struct Aircraft {
     key: String,
     dir: PathBuf,
     xml: PathBuf,
+    /// The `-set.xml` FlightGear reads for this variant.
+    set_file: PathBuf,
 }
 
 /// The aircraft folder the launcher scans, plus where else it looked.
@@ -100,6 +102,7 @@ impl AircraftCatalog {
                         .model
                         .clone()
                         .unwrap_or_else(|| variant.set_file.clone()),
+                    set_file: variant.set_file.clone(),
                 })
             })
             .collect()
@@ -1454,8 +1457,23 @@ fn api_fg(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
         .current_dir(&sh.root);
     if let Some(name) = value.get("aircraft").and_then(Value::as_str) {
         if let Some(aircraft) = sh.aircraft_named(name) {
-            cmd.env("FG_AIRCRAFT", &aircraft.name)
-                .env("FG_AIRCRAFT_DIR", &aircraft.dir);
+            // FlightGear resolves the aircraft's own `Aircraft/<folder>/…` paths
+            // (models, splash, `<load>`) against **fgdata**: an aircraft kept
+            // outside `$FG_ROOT/Aircraft` must be reachable there under the
+            // folder name its data uses — for the G91 that is `G91-R1B_HD` even
+            // when the folder on disk is `G91-R1B_HD-backup`. Without the link
+            // FG reads the set file, the first `<load>` into `Aircraft/…` fails
+            // (`Cannot open file Aircraft/G91-R1B_HD/Nasal/fgcamera/…`) and it
+            // shuts down a couple of seconds later, which looked like "avvia FG
+            // non funziona".
+            let folder = fg_aircraft_folder(&aircraft);
+            if let Some(note) = link_into_fgdata(sh, &folder, &aircraft.dir) {
+                sh.log_line(&note);
+            }
+            cmd.env("FG_AIRCRAFT", &aircraft.name);
+            // No `FG_AIRCRAFT_DIR`: with it FG loads the set file but keeps
+            // resolving `Aircraft/…` inside it against fgdata, i.e. into a
+            // folder that does not exist.
         }
     }
     sh.log_line(&format!(
@@ -3167,6 +3185,69 @@ const RENDERER_SOURCES: &[&str] = &[
 ///
 /// A stat per file (~100 files, a few ms): asked by `/api/run`, `/api/ab` and by
 /// `/api/state` (which the page reads once a second), so it stays cheap.
+/// The folder name FlightGear expects for this aircraft's data: the first
+/// `Aircraft/<name>/` its set file mentions, else the folder on disk.
+fn fg_aircraft_folder(aircraft: &Aircraft) -> String {
+    let folder_on_disk = aircraft
+        .dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Ok(text) = std::fs::read_to_string(&aircraft.set_file) else {
+        return folder_on_disk;
+    };
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("Aircraft/") {
+        let tail = &rest[at + "Aircraft/".len()..];
+        let name: String = tail
+            .chars()
+            .take_while(|c| *c != '/' && !c.is_whitespace() && *c != '<')
+            .collect();
+        if !name.is_empty() {
+            return name;
+        }
+        rest = tail;
+    }
+    folder_on_disk
+}
+
+/// Make `$FG_ROOT/Aircraft/<folder>` point at `dir` (a link, nothing is copied):
+/// the way an aircraft outside fgdata becomes loadable by FlightGear.
+fn link_into_fgdata(sh: &Shared, folder: &str, dir: &Path) -> Option<String> {
+    if folder.is_empty() {
+        return None;
+    }
+    let link = sh.fgdata.join("Aircraft").join(folder);
+    if let Ok(target) = std::fs::canonicalize(&link)
+        && target == std::fs::canonicalize(dir).unwrap_or_default()
+    {
+        return None; // already the right link
+    }
+    if std::fs::symlink_metadata(&link).is_ok() {
+        if !link.is_symlink() {
+            return Some(format!(
+                "FlightGear: {} esiste e non è un link, non lo tocco",
+                link.display()
+            ));
+        }
+        let _ = std::fs::remove_file(&link);
+    }
+    if let Some(parent) = link.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::os::unix::fs::symlink(dir, &link) {
+        Ok(()) => Some(format!(
+            "FlightGear: {} -> {} (l'aereo vive fuori da fgdata)",
+            link.display(),
+            dir.display()
+        )),
+        Err(e) => Some(format!(
+            "FlightGear: link {} non creato: {e}",
+            link.display()
+        )),
+    }
+}
+
 /// Is something already serving on `host:port` (FlightGear's httpd)?
 fn port_open(host: &str) -> bool {
     use std::net::ToSocketAddrs;

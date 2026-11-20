@@ -120,6 +120,14 @@ Two ways forward, and they are exclusive until §3 is done:
 1. **FlightGear's own JSBSim** (`--fg` with FG running): the aircraft behaves
    exactly as in FG, because *that* is FG. Start it from the launcher; the
    renderer reads the state through the property mirror and `POST /run.cgi`.
+   Two things the launcher has to get right, both fixed: the aircraft's own
+   `Aircraft/<folder>/…` paths are resolved by FG against **fgdata**, so an
+   aircraft kept outside it is linked in as `$FG_ROOT/Aircraft/<folder>` — the
+   folder name its data uses (`G91-R1B_HD`, even when the folder on disk is
+   `G91-R1B_HD-backup`); and `--aircraft-dir` cannot replace that link, because
+   with it FG loads the set file and then resolves `Aircraft/…` into a folder
+   that does not exist (`Cannot open file Aircraft/G91-R1B_HD/Nasal/fgcamera/…`,
+   FG exits ~3 s later).
 2. **Finish §3** (the four Nasal gaps and the livery/canvas hang): the aircraft's
    scripts then create the properties the FDM waits for, and `--jsbsim` can run
    the model on its own.
