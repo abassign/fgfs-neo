@@ -87,3 +87,39 @@ the host never sets.
 
 Until then the G91 keeps its animation tree with 4 script errors, and the
 stand-alone FDM cannot start from its scripts (§4).
+
+## 4. Stand-alone FDM and the cockpit: the switches need JSBSim
+
+The cockpit is not a local state machine: a `<pick>` writes a **command**
+(`…/sw-pneu-elect-set`) and JSBSim's systems compute both the effect and the
+**position** the knob is drawn at (`…/sw-pneu-elect-position`). Verified today
+through the viewer's control socket (`--api-port`):
+
+```
+get  fdm/jsbsim/systems/gauges/pneumatic/AAU-37A/sw-pneu-elect-set   -> 0
+run  property-toggle property=<the same path>                        -> ok
+get  …/sw-pneu-elect-set                                             -> 1
+get  …/sw-pneu-elect-position                                        -> (nothing: no FDM)
+```
+
+So the click path is fine and the tree does change; what is missing is the
+physics. Without it a switch writes a property nobody reads, and the knob of the
+animation keeps its position — a cockpit that looks broken. `interact::Runner`
+now says that once per session instead of staying silent.
+
+The reason there is no FDM on the G91: its model reads properties only
+FlightGear's Nasal creates (§3), and the learning loop that seeds them cannot
+discover the offender any more (JSBSim aborts inside a `<script>` `<set>`
+without naming it). What did improve: the model's own `<output>` blocks (logging
+lists with those properties, plus a malformed `route[` path) used to abort the
+FDM *while loading the model* and are now dropped from the cache copy, and a
+stalled learning loop ends with a diagnosis in ~5 s instead of ~95 s.
+
+Two ways forward, and they are exclusive until §3 is done:
+
+1. **FlightGear's own JSBSim** (`--fg` with FG running): the aircraft behaves
+   exactly as in FG, because *that* is FG. Start it from the launcher; the
+   renderer reads the state through the property mirror and `POST /run.cgi`.
+2. **Finish §3** (the four Nasal gaps and the livery/canvas hang): the aircraft's
+   scripts then create the properties the FDM waits for, and `--jsbsim` can run
+   the model on its own.

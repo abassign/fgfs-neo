@@ -103,6 +103,8 @@ pub struct Runner<'a> {
     fdm: Vec<(String, f64)>,
     /// Bindings executed by the last event, for the log and for FlightGear.
     fired: Vec<(Binding, Outcome)>,
+    /// One warning per session is enough when nothing is behind the cockpit.
+    warned_no_physics: bool,
 }
 
 impl<'a> Runner<'a> {
@@ -116,6 +118,7 @@ impl<'a> Runner<'a> {
             nasal,
             physics,
             fdm: Vec::new(),
+            warned_no_physics: false,
             fired: Vec::new(),
         }
     }
@@ -224,9 +227,20 @@ impl<'a> Runner<'a> {
                         log::warn!("FDM channel closed, {path} not sent");
                     }
                 }
-                None if self.physics.fg.is_none() => log::warn!(
-                    "click: {path} = {value} not sent to a physics engine (no FDM running, no FlightGear)"
-                ),
+                // The switch moved in the tree, but nothing will compute its
+                // position or its effect: JSBSim's systems own both. Say it once,
+                // with the way out — a dead cockpit with no explanation reads as
+                // a broken renderer (the G91's PHI systems are the current case,
+                // docs/backlog.md §3/§4).
+                None if self.physics.fg.is_none() && !self.warned_no_physics => {
+                    self.warned_no_physics = true;
+                    log::warn!(
+                        "cockpit: {path} = {value} has no physics behind it — no FDM running and \
+                         no FlightGear: the switch will not move, because JSBSim's systems \
+                         compute its position and its effect (start FlightGear and use --fg, or \
+                         see docs/backlog.md §4)"
+                    );
+                }
                 None => {} // FlightGear already ran the binding
             }
         }
