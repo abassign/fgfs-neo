@@ -9,6 +9,10 @@ OUT=${OUT:-/tmp/fgviewer-smoke.png}
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Architecture gates (docs/adr/0004): cheap, no build, they fail before the render.
+"$HERE/scripts/check-size.sh"
+"$HERE/scripts/check-layers.sh"
+
 [[ -f $AC ]] || { echo "smoke: modello non trovato: $AC" >&2; exit 1; }
 
 cd "$HERE"

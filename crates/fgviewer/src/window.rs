@@ -16,7 +16,6 @@ use anyhow::Context;
 use fg_assets::live::LiveModel;
 use fg_render::{Camera, DrawGroup, GpuScene, Renderer};
 use fg_scene::{Aabb, MeshPose, Scene, ground::LocalFrame};
-use fg_sim::FgClient;
 use glam::{Mat4, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -287,110 +286,38 @@ impl WindowScene {
     }
 }
 
-/// Live link to a running FG: a reader thread sends coherent snapshots through
-/// a channel (the event loop only drains it).
+/// Live link to a running simulator: a reader thread sends coherent snapshots
+/// through a channel (the event loop only drains it).
+///
+/// The transport is a [`fg_sim::live::SimLink`]: JSBSim child process, FG's
+/// websocket mirror or its httpd. This struct is the *only* thing the window
+/// knows about it, so a new transport never touches this file.
 pub struct LiveBridge {
     pub rx: Receiver<fg_sim::Snapshot>,
-    /// Commands for JSBSim's control socket: what a cockpit `<pick>` writes to
-    /// `/fdm/jsbsim/**` has to reach the physics, not just our tree (C102).
-    /// `None` when there is no FDM.
+    /// Commands for the link: what a cockpit `<pick>` writes has to reach the
+    /// physics, not just our tree (C102). `None` when the link cannot be
+    /// written (FlightGear's mirror is read-only: the app replays bindings).
     pub commands: Option<interact::FdmSender>,
     pub origin_ecef: [f64; 3],
     pub follow: bool,
 }
 
-/// How to read the state and the animated properties.
-pub struct LiveConfig {
-    /// Stand-alone JSBSim process (C73): physics without FlightGear.
-    pub fdm: Option<fg_sim::jsbsim::Jsbsim>,
-    /// httpd client: fallback transport and `--fg-view` queries.
-    pub client: Option<FgClient>,
-    pub origin_ecef: [f64; 3],
-    pub follow: bool,
-    /// Depth of the httpd snapshot (`/json/?d=N`).
-    pub props_depth: u32,
-    /// Target rate of the httpd polling, used only without the websocket.
-    pub poll_hz: u32,
-    /// `host:port` of FG's httpd for `/PropertyTreeMirror`: the websocket is
-    /// the default transport, `None` forces httpd polling.
-    pub ws: Option<String>,
-    /// Subtree mirrored by the websocket (`/` = whole tree).
-    pub ws_path: String,
-    /// Proprietà JSBSim da leggere e pubblicare in `/fdm/jsbsim/**` (C93):
-    /// sono i percorsi che le `<condition>` del modello cercano e che senza FDM
-    /// non esistono.
-    pub fdm_paths: Vec<String>,
-    /// Physics refresh rate in Hz: property batches and state packets.
-    pub fdm_rate_hz: u32,
-    /// Where to cache the measured rate classes (C107), when the FDM is ours.
-    pub classes_path: Option<std::path::PathBuf>,
-}
-
 impl LiveBridge {
-    /// Start the reader thread: websocket mirror when available, otherwise the
-    /// httpd snapshot loop.
-    pub fn spawn(mut cfg: LiveConfig) -> Self {
-        let origin_ecef = cfg.origin_ecef;
-        let follow = cfg.follow;
+    /// Start the reader thread on `link`.
+    pub fn spawn(
+        link: Box<dyn fg_sim::live::SimLink>,
+        options: fg_sim::live::Options,
+        origin_ecef: [f64; 3],
+        follow: bool,
+    ) -> Self {
         let (tx, rx) = channel();
-        // Commands from the window (cockpit clicks) to the FDM thread.
-        let (cmd_tx, cmd_rx) = channel::<interact::FdmRequest>();
-        let has_fdm = cfg.fdm.is_some();
-        std::thread::Builder::new()
-            .name("fg-live".into())
-            .spawn(move || {
-                if let Some(fdm) = cfg.fdm.take() {
-                    log::info!(
-                        "live: JSBSim in un processo a parte (UDP, comandi TCP) — nessun FlightGear"
-                    );
-                    run_fdm(
-                        fdm,
-                        cfg.fdm_paths.clone(),
-                        cfg.fdm_rate_hz,
-                        cfg.classes_path.clone(),
-                        tx,
-                        cmd_rx,
-                    );
-                    return;
-                }
-                let Some(client) = cfg.client.take() else {
-                    log::warn!("live: nessuna sorgente di stato (ne' FG ne' JSBSim)");
-                    return;
-                };
-                if let Some(addr) = cfg.ws.clone() {
-                    // Without this FG only propagates value changes to parent
-                    // listeners under `/sim` (which sets VALUE_CHANGED_DOWN in
-                    // main.cxx), so a mirror of `/` would stay silent. It is a
-                    // documented SimGear knob (`props.cxx`), set at runtime so
-                    // any FG instance works without a special command line.
-                    if let Err(e) = client.enable_parent_listeners() {
-                        log::warn!("parent_listeners non attivabile ({e})");
-                    }
-                    match fg_sim::PropertyMirror::connect(
-                        &addr,
-                        &cfg.ws_path,
-                        Duration::from_secs(5),
-                    ) {
-                        Ok(mirror) => {
-                            log::info!(
-                                "FG live: websocket /PropertyTreeMirror{} su {addr} ({} proprieta' iniziali)",
-                                cfg.ws_path,
-                                mirror.tree().len()
-                            );
-                            run_mirror(mirror, tx);
-                            return;
-                        }
-                        Err(e) => log::warn!(
-                            "mirror websocket non disponibile ({e}); ripiego sul polling httpd"
-                        ),
-                    }
-                }
-                run_http(client, cfg.props_depth, cfg.poll_hz, tx);
-            })
-            .expect("thread live FG");
+        let (cmd_tx, cmd_rx) = channel::<fg_sim::live::Command>();
+        // Only a link that answers reads is worth a command channel.
+        let commands = link.capabilities().pipelined.then_some(cmd_tx);
+        fg_sim::live::spawn(link, options, tx, cmd_rx);
         Self {
             rx,
-            commands: has_fdm.then_some(cmd_tx),
+            commands,
             origin_ecef,
             follow,
         }
@@ -415,445 +342,6 @@ fn coerce_value(text: &str, node_type: Option<&str>) -> fg_props::PropValue {
                 fg_props::PropValue::String(std::rc::Rc::from(t))
             }
         }
-    }
-}
-
-/// `JSBSim> <path> = <value>` → `(path, value)`.
-///
-/// Lines that are not answers (the banner, `set successful`) return `None`.
-fn parse_reply(line: &str) -> Option<(&str, f64)> {
-    let (left, right) = line.rsplit_once('=')?;
-    let value = right.trim().parse::<f64>().ok()?;
-    let path = left
-        .trim()
-        .rsplit_once("JSBSim>")
-        .map_or(left.trim(), |(_, rest)| rest.trim());
-    // A `get` answer is `path = value`; anything else (a property whose name
-    // contains '=') is junk for us.
-    let path = path.trim();
-    if path.is_empty() || path.contains(' ') && !path.contains('/') {
-        return None;
-    }
-    Some((path, value))
-}
-
-/// Push loop for the websocket mirror: FG sends the deltas, we forward a
-/// snapshot whenever something changed.
-fn run_mirror(mut mirror: fg_sim::PropertyMirror, tx: std::sync::mpsc::Sender<fg_sim::Snapshot>) {
-    let mut last_message = Instant::now();
-    let mut log_at = Instant::now();
-    let mut sent = 0u64;
-    let mut warned_silent = false;
-    loop {
-        let delta = match mirror.poll(Duration::from_millis(200)) {
-            Ok(delta) => delta,
-            Err(e) => {
-                log::warn!("mirror websocket interrotto ({e}); tengo l'ultimo stato");
-                return;
-            }
-        };
-        if mirror.is_closed() {
-            log::warn!("FG ha chiuso il mirror websocket; tengo l'ultimo stato");
-            return;
-        }
-        if !delta.is_empty() {
-            last_message = Instant::now();
-            match mirror.snapshot() {
-                Ok(snapshot) => {
-                    sent += 1;
-                    if log_at.elapsed() >= Duration::from_secs(2) {
-                        log_at = Instant::now();
-                        log::debug!(
-                            "mirror: +{}~{} -{} props in un colpo ({} totali, {} snapshot, {} messaggi)",
-                            delta.created,
-                            delta.changed,
-                            delta.removed,
-                            mirror.tree().len(),
-                            sent,
-                            mirror.tree().messages()
-                        );
-                    }
-                    if tx.send(snapshot).is_err() {
-                        return; // viewer closed
-                    }
-                }
-                // the tree can be missing the state for a moment (e.g. after
-                // a reset): keep syncing, just do not publish a snapshot
-                Err(e) => log::debug!("mirror senza stato: {e}"),
-            }
-        }
-        // A parked aircraft still changes `/sim/time/*`: complete silence for
-        // a few seconds means FG is not pushing, not that nothing happens.
-        if !warned_silent && sent == 0 && last_message.elapsed() >= Duration::from_secs(3) {
-            warned_silent = true;
-            log::warn!(
-                "mirror senza delta da 3 s: controlla /sim/property-locking/parent_listeners in FG"
-            );
-        }
-        // FG only answers pings; a quiet tree (viewer paused) still needs the
-        // connection to stay open.
-        if last_message.elapsed() >= Duration::from_secs(20) {
-            last_message = Instant::now();
-            if let Err(e) = mirror.keepalive() {
-                log::warn!("keepalive del mirror fallito ({e})");
-                return;
-            }
-        }
-    }
-}
-
-/// Publish one FDM value onto the FG side of the engines (`/engines/engine[i]/…`).
-///
-/// FlightGear's FDM glue copies the engine state from JSBSim onto that group
-/// after every step (`FGJSBsim::Run()`), and the **aircraft's own model** reads
-/// it back: `ORPHEUS_MK_803.xml` drives its spool-up lookup from
-/// `/engines/engine[0]/n1|n2`. A stand-alone JSBSim publishes the same numbers on
-/// `propulsion/engine[i]/…`, so the bridge mirrors them. Only what moved is
-/// written: a parked aircraft costs no traffic (C155).
-fn mirror_engine(
-    fdm: &mut fg_sim::jsbsim::Jsbsim,
-    last: &mut std::collections::HashMap<String, f64>,
-    path: &str,
-    value: f64,
-) {
-    let Some((target, scale)) = fg_sim::jsbsim::engine_mirror_target(path) else {
-        return;
-    };
-    let value = value * scale;
-    if last
-        .get(&target)
-        .is_some_and(|old| (*old - value).abs() <= 1e-9)
-    {
-        return;
-    }
-    // The target is an **absolute** path: those nodes live at the JSBSim tree
-    // root, outside `/fdm/jsbsim`, which is where the seed created them.
-    match fdm.set_nowait(&target, value) {
-        Ok(()) => {
-            last.insert(target, value);
-        }
-        Err(e) => log::warn!("FDM: engine mirror {target}: {e}"),
-    }
-}
-
-/// Physics from a stand-alone JSBSim: one `FGNetFDM` packet per frame.
-fn run_fdm(
-    mut fdm: fg_sim::jsbsim::Jsbsim,
-    fdm_paths: Vec<String>,
-    rate_hz: u32,
-    classes_path: Option<std::path::PathBuf>,
-    tx: std::sync::mpsc::Sender<fg_sim::Snapshot>,
-    commands: Receiver<interact::FdmRequest>,
-) {
-    let period = Duration::from_secs_f64(1.0 / f64::from(rate_hz.max(1)));
-    let mut next_batch = Instant::now();
-    let mut warned = false;
-    // Values for `/fdm/jsbsim/**`: from the CSV stream when JSBSim has one
-    // (every animated property, at the physics rate), otherwise from batches of
-    // `get`s on the control socket.
-    let mut fdm_props = fg_scene::props::PropMap::new();
-    let streaming = fdm.has_stream();
-    let mut outstanding = 0usize;
-    let mut batches = 0u32;
-    let mut samples = 0u32;
-    let mut batches_at = Instant::now();
-    // Reads asked for by a cockpit click go first in the next batch.
-    let mut priority: Vec<String> = Vec::new();
-    let mut clicked_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // **Sample and hold** for the properties we write (C108).
-    //
-    // A knob is drawn at the very property the drag writes, and the same
-    // property also arrives in the stream: until JSBSim has applied our `set`,
-    // the stream carries the *old* value and the control flickers between the two
-    // (a rotating device "goes crazy"). Like a real servo loop: our value is held
-    // until the feedback confirms it (or the timeout says the FDM transformed it).
-    let mut hold: std::collections::HashMap<String, (f64, Instant)> =
-        std::collections::HashMap::new();
-    // The FG side of the engines, as last published (`/engines/engine[i]/…`): a
-    // value that has not moved is not written again, so a parked aircraft costs
-    // no traffic (C155).
-    let mut engines_mirrored: std::collections::HashMap<String, f64> =
-        std::collections::HashMap::new();
-    let mut held_skips = 0u32;
-    let mut packets = 0u32;
-    let mut packets_at = Instant::now();
-    if streaming {
-        let streams = fdm.stream_ports();
-        let detail: Vec<String> = streams
-            .iter()
-            .map(|(port, n)| format!("{n} props on {port}"))
-            .collect();
-        log::info!(
-            "FDM: {} CSV stream(s), fastest {rate_hz} Hz: {}",
-            streams.len(),
-            detail.join(", ")
-        );
-    }
-    // Rate measurement (C107): with a single stream every animated property is
-    // sampled at the full rate, so this is where the split is learned. Once a
-    // split is cached JSBSim sends the three classes itself.
-    let measuring = streaming && classes_path.is_some();
-    let mut rates = fg_sim::rates::RateTable::new(1.0 / 128.0);
-    let mut measured_at = Instant::now();
-    let mut rate_dt = Instant::now();
-    loop {
-        // Cockpit clicks: what a `<pick>` wrote to `/fdm/jsbsim/**` goes to the
-        // physics here; the read-backs ask for the value the control is drawn at.
-        while let Ok(request) = commands.try_recv() {
-            match request {
-                interact::FdmRequest::Set(path, value) => {
-                    match fdm.set_nowait(&path, value) {
-                        Ok(()) => log::info!("FDM set {path} = {value} (cockpit click)"),
-                        Err(e) => log::warn!("FDM set {path}: {e}"),
-                    }
-                    if !priority.contains(&path) {
-                        priority.push(path.clone());
-                    }
-                    // Optimistic value in the snapshot: the overlay must not put
-                    // the pre-drag value back while the loop settles.
-                    fdm_props.insert(
-                        format!("/fdm/jsbsim/{path}"),
-                        fg_scene::props::PropValue::Number(value),
-                    );
-                    hold.insert(path, (value, Instant::now()));
-                }
-                interact::FdmRequest::Read(paths) => {
-                    for path in paths {
-                        clicked_paths.insert(path.clone());
-                        if !priority.contains(&path) {
-                            priority.push(path);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Answers to the read-backs (the stream already carries everything the
-        // animations read).
-        loop {
-            match fdm.try_line() {
-                Ok(Some(line)) => {
-                    // Only a `get` answer is one of ours: the `set` acks the
-                    // engine mirror produces must not release the batch throttle.
-                    let Some((path, value)) = parse_reply(&line) else {
-                        continue;
-                    };
-                    outstanding = outstanding.saturating_sub(1);
-                    mirror_engine(&mut fdm, &mut engines_mirrored, path, value);
-                    if clicked_paths.remove(path) {
-                        log::info!("FDM: {path} = {value} (click read-back)");
-                    }
-                    fdm_props.insert(
-                        format!("/fdm/jsbsim/{path}"),
-                        fg_scene::props::PropValue::Number(value),
-                    );
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    log::debug!("FDM: control socket read: {e}");
-                    break;
-                }
-            }
-        }
-        // Read-backs always ride the control socket; the background set only
-        // exists when there is no stream (otherwise it would be wasted traffic).
-        let now = Instant::now();
-        if now >= next_batch && outstanding < 4 * fdm_paths.len().max(1) {
-            next_batch = (next_batch + period).max(now + period / 2);
-            let mut paths: Vec<String> = Vec::with_capacity(priority.len() + fdm_paths.len());
-            for path in priority.drain(..) {
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-            if !streaming {
-                for path in &fdm_paths {
-                    if !paths.contains(path) {
-                        paths.push(path.clone());
-                    }
-                }
-            }
-            if !paths.is_empty() && fdm.request_batch(&paths).is_ok() {
-                outstanding = paths.len();
-                batches += 1;
-            }
-        }
-
-        // One sample from each source per pass: the loop wakes at the physics
-        // rate, so this is the arrival rate.
-        let mut newest: Option<fg_sim::net_fdm::NetFdm> = None;
-        match fdm.recv_streams(Duration::from_millis(1)) {
-            Ok((values, datagrams)) => {
-                samples += datagrams as u32;
-                let dt = rate_dt.elapsed().as_secs_f64();
-                rate_dt = Instant::now();
-                for (path, value) in values {
-                    if measuring {
-                        rates.update(&path, value, dt);
-                    }
-                    mirror_engine(&mut fdm, &mut engines_mirrored, &path, value);
-                    if let Some((expected, since)) = hold.get(&path) {
-                        let close = (value - expected).abs() <= 1e-6 * expected.abs().max(1.0);
-                        if !close && since.elapsed() < Duration::from_millis(200) {
-                            // Feedback has not caught up: keep what we wrote.
-                            held_skips += 1;
-                            log::trace!(
-                                "FDM: hold {path} = {value} (ours {expected}, {:.0} ms)",
-                                since.elapsed().as_secs_f64() * 1000.0
-                            );
-                            continue;
-                        }
-                        log::debug!(
-                            "FDM: {path} confirmed = {value} after {:.0} ms",
-                            since.elapsed().as_secs_f64() * 1000.0
-                        );
-                        hold.remove(&path);
-                    }
-                    fdm_props.insert(
-                        format!("/fdm/jsbsim/{path}"),
-                        fg_scene::props::PropValue::Number(value),
-                    );
-                }
-            }
-            Err(e) => {
-                log::warn!("FDM: {e}; keeping the last state");
-                return;
-            }
-        }
-        match fdm.recv(Duration::from_millis(1)) {
-            Ok(Some(packet)) => {
-                warned = false;
-                newest = Some(packet);
-                packets += 1;
-                // Take the freshest state, not every sample.
-                loop {
-                    match fdm.recv(Duration::from_millis(1)) {
-                        Ok(Some(packet)) => {
-                            newest = Some(packet);
-                            packets += 1;
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            log::warn!("FDM: {e}; keeping the last state");
-                            return;
-                        }
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                log::warn!("FDM: {e}; keeping the last state");
-                return;
-            }
-        }
-        if packets_at.elapsed() >= Duration::from_secs(1) {
-            log::debug!("FDM: {packets} packets/s");
-            packets = 0;
-            packets_at = Instant::now();
-        }
-        // Learn (and cache) the rate-class split after a few seconds of samples.
-        if measuring && measured_at.elapsed() >= Duration::from_secs(6) {
-            measured_at = Instant::now();
-            let classes = rates.classes_with(&fdm_paths);
-            let Some(path) = classes_path.clone() else {
-                continue;
-            };
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&path, classes.to_json()) {
-                Ok(()) => {
-                    let non_empty: Vec<String> = classes
-                        .levels
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, paths)| !paths.is_empty())
-                        .map(|(i, paths)| {
-                            format!("{}@{}({})", paths.len(), fg_sim::rates::LEVELS_HZ[i], i)
-                        })
-                        .collect();
-                    log::info!(
-                        "FDM: measured rate levels ({} properties): {} -> {} (used from the next start)",
-                        rates.len(),
-                        non_empty.join(" "),
-                        path.display()
-                    );
-                }
-                Err(e) => log::warn!("FDM: cannot cache the rate classes ({e})"),
-            }
-            for (path, relative, changed) in rates.top(8) {
-                log::info!(
-                    "FDM: rate {path}: {relative:.2}/s of its magnitude, changed {:.1}% of samples",
-                    changed * 100.0
-                );
-            }
-        }
-        if batches_at.elapsed() >= Duration::from_secs(5) {
-            let seconds = batches_at.elapsed().as_secs_f64();
-            log::debug!(
-                "FDM: {} values ({} stream samples/s, {:.0} batches/s, {held_skips} held)",
-                fdm_props.len(),
-                (f64::from(samples) / seconds).round(),
-                f64::from(batches) / seconds
-            );
-            batches = 0;
-            samples = 0;
-            held_skips = 0;
-            batches_at = Instant::now();
-        }
-        let Some(packet) = newest else {
-            if !fdm.is_running() && !warned {
-                log::warn!(
-                    "JSBSim terminated (log: {}); keeping the last state",
-                    fdm.log_path().display()
-                );
-                return;
-            }
-            // Nothing arrived in this pass: yield instead of spinning.
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        };
-        let mut snapshot = packet.snapshot();
-        for (k, v) in &fdm_props {
-            snapshot.props.insert(k.clone(), v.clone());
-        }
-        if tx.send(snapshot).is_err() {
-            return; // viewer closed
-        }
-    }
-}
-
-fn run_http(
-    client: FgClient,
-    props_depth: u32,
-    poll_hz: u32,
-    tx: std::sync::mpsc::Sender<fg_sim::Snapshot>,
-) {
-    let interval = Duration::from_millis(1000 / u64::from(poll_hz.max(1)));
-    let mut warned = false;
-    loop {
-        let start = Instant::now();
-        match client.snapshot_tree(props_depth) {
-            Ok(snapshot) => {
-                warned = false;
-                log::debug!(
-                    "poll httpd: {} props in {:.1} ms",
-                    snapshot.props.len(),
-                    start.elapsed().as_secs_f64() * 1000.0
-                );
-                if tx.send(snapshot).is_err() {
-                    return; // viewer closed
-                }
-            }
-            Err(e) => {
-                if !warned {
-                    log::warn!("FG non raggiungibile ({e}); continuo con l'ultimo stato");
-                    warned = true;
-                }
-            }
-        }
-        let rest = interval.saturating_sub(start.elapsed());
-        std::thread::sleep(rest.max(Duration::from_millis(10)));
     }
 }
 
@@ -1233,7 +721,7 @@ impl App {
         // interruttori con `setprop("/fdm/jsbsim/…")`: senza questo ponte quei
         // valori restano nel loro albero e JSBSim non vede nulla — la sequenza di
         // avviamento "gira" ma non aziona niente. È lo stesso percorso di un clic
-        // in cabina (`FdmRequest::Set`).
+        // in cabina (`FdmCommand::Set`).
         let written = nasal.take_written();
         if !written.is_empty()
             && let Some(tx) = scene.live.as_ref().and_then(|l| l.commands.as_ref())
@@ -1242,7 +730,7 @@ impl App {
             // le pubblica lui: rispedirgliele sarebbe un rimbalzo) e niente
             // stringhe (lo stato di presentazione non è una grandezza fisica).
             let outputs = &scene.fdm_outputs;
-            let mut forwarded = 0usize;
+            let mut batch: Vec<(String, f64)> = Vec::new();
             let mut first: Option<String> = None;
             for (path, value) in &written {
                 if matches!(value, fg_props::PropValue::String(_)) {
@@ -1254,22 +742,20 @@ impl App {
                 if outputs.iter().any(|o| o == tail) {
                     continue;
                 }
-                if first.is_none() {
-                    first = Some(tail.to_string());
-                }
-                let _ = tx.send(crate::interact::FdmRequest::Set(
-                    tail.to_string(),
-                    value.as_f64(),
-                ));
-                forwarded += 1;
+                first.get_or_insert(tail.to_string());
+                batch.push((tail.to_string(), value.as_f64()));
             }
-            if forwarded > 0 {
-                // Poche righe per procedura e sono **la** prova che i comandi
-                // dell'aereo arrivano alla fisica: restano a livello info.
+            if !batch.is_empty() {
+                // **La** prova che i comandi dell'aereo arrivano alla fisica,
+                // poche righe per procedura: resta a livello info.
                 log::info!(
-                    "Nasal → FDM: {forwarded} comandi ({}…)",
+                    "Nasal → FDM: {} comandi ({}…)",
+                    batch.len(),
                     first.unwrap_or_default()
                 );
+                // One message per frame: a start-up sequence writes a dozen
+                // values at once, and each `Set` would become a log line.
+                let _ = tx.send(interact::FdmCommand::Script(batch));
             }
         }
         if fired > 0 {
@@ -2005,7 +1491,7 @@ impl App {
                     && let Some(tx) = scene.live.as_ref().and_then(|l| l.commands.as_ref())
                 {
                     if let Some(number) = Some(parsed.as_f64()) {
-                        let _ = tx.send(interact::FdmRequest::Set(tail.to_string(), number));
+                        let _ = tx.send(interact::FdmCommand::Set(tail.to_string(), number));
                     }
                 }
                 log::info!("api: set {path} = {}", parsed.as_string());

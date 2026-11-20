@@ -36,3 +36,9 @@ ureq = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 winit = "0.30"
+
+# Release con LTO sottile e una sola codegen unit: gli interpreti (Nasal) e il
+# renderer sono due binari caldi e la differenza si misura (scripts/nasal-bench.sh).
+[profile.release]
+lto = "thin"
+codegen-units = 1

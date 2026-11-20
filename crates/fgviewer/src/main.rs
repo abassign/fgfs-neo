@@ -16,9 +16,12 @@ use glam::{Mat4, Vec3};
 
 mod ab_camera;
 mod api;
+mod declarations;
+mod fdm_paths;
 mod instruments;
 mod interact;
 mod pick;
+mod probe;
 mod scene_light;
 mod window;
 
@@ -464,6 +467,24 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    // The aircraft's JSBSim model declares its own state (commands, integrators,
+    // instrument outputs): in FG those nodes exist as soon as the FDM is loaded
+    // and the animations read them. Created here, before the FG snapshot and the
+    // `--prop` overrides, because those are authoritative (C121).
+    // Path -> declared value: the tree gets them, and the FDM seed skips them
+    // (JSBSim creates its own subtree: sending those paths back as
+    // `--property` made it abort, and they ate the 900-entry seed budget).
+    // Le proprietà che l'FDM dichiara devono esistere prima degli script
+    // (`docs/property-tree.md` §2.b): scansione qui, seeding dentro il runtime
+    // Nasal, prima di eseguire i file dell'aereo.
+    let decl = declarations::scan(
+        args.aircraft.as_deref(),
+        args.aircraft_root.as_deref(),
+        fgdata.as_deref(),
+    );
+    let declared = decl.values.clone();
+    let engine_count = decl.engines;
+
     // F2/F3: la "regia" dell'aereo. Senza FG collegato le proprietà iniziali
     // arrivano dal `-set.xml` e dagli script Nasal dell'aereo (come FG al
     // caricamento): livree, parti mostrate/nascoste, strumenti, carichi.
@@ -488,6 +509,20 @@ fn main() -> anyhow::Result<()> {
                             fg_assets::nasal_host::NasalRuntime::new(vec![root.clone()])
                         }
                     };
+                // **Ordine di FG** (`Main/fg_init.cxx`, `fgPostInitSubsystems`:
+                // "Initialize the Nasal interpreter. Do this last, so that the
+                // loaded scripts see initialized state"): the FDM's nodes exist
+                // *before* the aircraft's scripts run. Without this, scripts that
+                // read `/fdm/jsbsim/**` with `getprop` got `nil` and died in
+                // arithmetic (`phi.nas`, `accelerometer.nas`, `ambient_data.nas`,
+                // `StandIlluminator.nas`, `tacan_nav_arn_21.nas` — C157).
+                if !decl.values.is_empty() {
+                    rt.tree_mut(|tree| declarations::seed(tree, &decl));
+                    log::info!(
+                        "FDM: {} proprietà dichiarate create nell'albero prima degli script",
+                        decl.values.len()
+                    );
+                }
                 if !args.no_nasal {
                     // 0. moduli Nasal core di fgdata (props, globals, std, io,
                     //    modules, …): sono script veri, li esegue questo
@@ -559,54 +594,6 @@ fn main() -> anyhow::Result<()> {
                 Err(e) => log::warn!("{}: {e}", file.display()),
             },
             Err(e) => log::warn!("{}: {e}", file.display()),
-        }
-    }
-    // The aircraft's JSBSim model declares its own state (commands, integrators,
-    // instrument outputs): in FG those nodes exist as soon as the FDM is loaded
-    // and the animations read them. Created here, before the FG snapshot and the
-    // `--prop` overrides, because those are authoritative (C121).
-    // Path -> declared value: the tree gets them, and the FDM seed skips them
-    // (JSBSim creates its own subtree: sending those paths back as
-    // `--property` made it abort, and they ate the 900-entry seed budget).
-    let mut declared: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
-    // How many engines the JSBSim model has: FG publishes one
-    // `/engines/engine[i]/…` group per engine (`FGJSBsim::Run()`), and the
-    // model's own tables read some of those paths **absolutely** (C155).
-    let mut engine_count = 0usize;
-    if let Some(xml) = &args.aircraft {
-        let root = args
-            .aircraft_root
-            .clone()
-            .unwrap_or_else(|| default_aircraft_root(xml));
-        if let Some(model) = fg_sim::jsbsim::model_xml_for(xml, &root) {
-            let mut systems = vec![root.join("Systems")];
-            if let Some(fg) = &fgdata {
-                systems.push(fg.join("Aircraft/Generic/JSBSim/Systems"));
-            }
-            declared = fg_sim::jsbsim::declared_properties(&model, &systems)
-                .into_iter()
-                .collect();
-            engine_count = fg_sim::jsbsim::engine_count(&model, &systems);
-            if engine_count > 1 {
-                log::info!(
-                    "FDM: {engine_count} motori nel modello: /engines/engine[0..{}] come in FG",
-                    engine_count - 1
-                );
-            }
-            let before = props_tree.flatten().len();
-            for (path, value) in &declared {
-                props_tree.set(path, fg_props::PropValue::Float(*value));
-            }
-            log::info!(
-                "FDM: {} proprietà dichiarate da {} (albero {before} -> {}, +{})",
-                declared.len(),
-                model
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                props_tree.flatten().len(),
-                props_tree.flatten().len() - before
-            );
         }
     }
     fg_assets::prop_bridge::overlay(&mut props_tree, &props);
@@ -1178,74 +1165,18 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Properties to publish in `/fdm/jsbsim/**` from the FDM (C93/C106).
-    //
-    // **Every** property the animations read, not just the `<condition>` ones:
-    // a `<translate>`/`<rotate>` driven by a JSBSim value that we never publish
-    // stays at its default, so the part either does not move or moves only when
-    // something else happens to touch it - the "jerky moving objects" report.
-    // The FDM is authoritative for these paths, so they are fetched even when the
-    // tree already has a (stale) value.
-    // (computed here: both the probe and the live bridge use the list)
     // Cartella dell'aereo (per leggere cosa i suoi script chiedono all'FDM).
     let aircraft_dir = args.aircraft.as_ref().map(|xml| {
         args.aircraft_root
             .clone()
             .unwrap_or_else(|| default_aircraft_root(xml))
     });
-    let fdm_paths: Vec<String> = {
-        let mut paths: Vec<String> = live
-            .as_ref()
-            .map(|l| {
-                let mut all = l.condition_paths();
-                all.extend(l.animation_paths());
-                all
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.starts_with("/fdm/jsbsim/"))
-            .map(|p| p.trim_start_matches("/fdm/jsbsim/").to_string())
-            .collect();
-        // **Ciò che leggono gli script dell'aereo.** Le animazioni dichiarano le
-        // proprietà JSBSim che disegnano; il Nasal dell'aereo ne legge altre che
-        // nessuna animazione tocca (`propulsion/engine/n1|n2` per la macchina a
-        // fasi dell'avviamento, le tensioni dei bus, …). Se non le pubblichiamo,
-        // `getprop` torna `nil` e la regia si ferma: si raccolgono dai sorgenti.
-        for path in aircraft_dir
-            .as_deref()
-            .map(nasal_fdm_reads)
-            .unwrap_or_default()
-        {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        // Le tensioni dei bus: non le legge nessuna animazione, ma le legge
-        // l'impianto elettrico dell'aereo (e da lì gli strumenti: senza tensione
-        // i giroscopi restano in bandiera). Si pubblicano solo se il modello le
-        // calcola davvero.
-        for i in 0..3 {
-            let path = format!("systems/electric/bus[{i}]/V");
-            if declared.contains_key(&format!("/fdm/jsbsim/{path}")) && !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        // The engine mirror (C155): the values FG copies onto
-        // `/engines/engine[i]/…` come from these JSBSim properties, so they have
-        // to travel in the stream (and therefore be classified).
-        for path in fg_sim::jsbsim::engine_source_paths(engine_count) {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        // `/gui/…` is the **scripts'** presentation state (the engine-start
-        // message is a string): publishing it from the FDM overwrites that string
-        // with the model's numeric 0 on every frame. C152 removed the seed, this
-        // is the same rule for the stream.
-        paths.retain(|path| !path.contains("/gui/"));
-        paths.sort();
-        paths.dedup();
-        paths
-    };
+    let fdm_paths = fdm_paths::live_paths(
+        live.as_ref(),
+        aircraft_dir.as_deref(),
+        &declared,
+        engine_count,
+    );
     if !fdm_paths.is_empty() {
         log::info!(
             "FDM: {} proprietà /fdm/jsbsim da pubblicare: {}…",
@@ -1403,14 +1334,14 @@ fn main() -> anyhow::Result<()> {
             cfg.ctrl_port
         );
         match fg_sim::jsbsim::Jsbsim::start(&cfg, std::time::Duration::from_secs(20)) {
-            Ok(mut started) => {
+            Ok(started) => {
                 log::info!(
                     "FDM: root {} (log {})",
                     started.root().display(),
                     started.log_path().display()
                 );
                 if let Some(seconds) = args.fdm_seconds {
-                    run_fdm_probe(&mut started, seconds, &fdm_paths)?;
+                    probe::run(started, seconds, fdm_paths.clone())?;
                     return Ok(());
                 }
                 fdm = Some(started);
@@ -1693,21 +1624,19 @@ fn main() -> anyhow::Result<()> {
         let bridge = if let Some(jsb) = fdm.take() {
             let origin_ecef = origin
                 .ok_or_else(|| anyhow::anyhow!("--jsbsim richiede un --obj con riga '# gbs'"))?;
-            Some(window::LiveBridge::spawn(window::LiveConfig {
-                fdm: Some(jsb),
-                client: None,
+            let link: Box<dyn fg_sim::live::SimLink> = Box::new(fg_sim::live::JsbsimLink::new(jsb));
+            Some(window::LiveBridge::spawn(
+                link,
+                fg_sim::live::Options {
+                    rate_hz: args.fdm_rate.max(1),
+                    watch: fdm_paths.clone(),
+                    // Only ask for the split when it has to be learned: with a
+                    // cached split JSBSim already sends the three classes.
+                    classes_path: learning.then(|| classes_path.clone()).flatten(),
+                },
                 origin_ecef,
-                follow: args.follow,
-                props_depth: args.props_depth,
-                poll_hz: args.poll_hz,
-                ws: None,
-                ws_path: args.ws_path.clone(),
-                fdm_paths: fdm_paths.clone(),
-                fdm_rate_hz: args.fdm_rate.max(1),
-                // Only ask for the split when it has to be learned: with a cached
-                // split JSBSim already sends the three classes.
-                classes_path: learning.then(|| classes_path.clone()).flatten(),
-            }))
+                args.follow,
+            ))
         } else {
             match (fg_client.take(), origin) {
                 (Some(client), Some(origin_ecef)) => {
@@ -1721,19 +1650,57 @@ fn main() -> anyhow::Result<()> {
                             bail!("--live {other:?}: atteso \"ws\" o \"http\"");
                         }
                     };
-                    Some(window::LiveBridge::spawn(window::LiveConfig {
-                        fdm: None,
-                        client: Some(client),
+                    // Without this FG only propagates value changes to parent
+                    // listeners under `/sim` (which sets VALUE_CHANGED_DOWN in
+                    // main.cxx), so a mirror of `/` would stay silent. It is a
+                    // documented SimGear knob (props.cxx), set at runtime so any
+                    // FG instance works without a special command line.
+                    if ws.is_some()
+                        && let Err(e) = client.enable_parent_listeners()
+                    {
+                        log::warn!("parent_listeners non attivabile ({e})");
+                    }
+                    let link: Box<dyn fg_sim::live::SimLink> = match &ws {
+                        Some(addr) => match fg_sim::live::MirrorLink::connect(
+                            addr,
+                            &args.ws_path,
+                            std::time::Duration::from_secs(5),
+                        ) {
+                            Ok(link) => {
+                                log::info!(
+                                    "FG live: websocket /PropertyTreeMirror{} su {addr} ({} proprieta' iniziali)",
+                                    args.ws_path,
+                                    link.property_count()
+                                );
+                                Box::new(link)
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "mirror websocket non disponibile ({e}); ripiego sul polling httpd"
+                                );
+                                Box::new(fg_sim::live::HttpLink::new(
+                                    client,
+                                    args.props_depth,
+                                    args.poll_hz,
+                                ))
+                            }
+                        },
+                        None => Box::new(fg_sim::live::HttpLink::new(
+                            client,
+                            args.props_depth,
+                            args.poll_hz,
+                        )),
+                    };
+                    Some(window::LiveBridge::spawn(
+                        link,
+                        fg_sim::live::Options {
+                            rate_hz: args.fdm_rate.max(1),
+                            watch: Vec::new(),
+                            classes_path: None,
+                        },
                         origin_ecef,
-                        follow: args.follow,
-                        props_depth: args.props_depth,
-                        poll_hz: args.poll_hz,
-                        ws,
-                        ws_path: args.ws_path.clone(),
-                        fdm_paths: Vec::new(),
-                        fdm_rate_hz: args.fdm_rate.max(1),
-                        classes_path: None,
-                    }))
+                        args.follow,
+                    ))
                 }
                 _ => None,
             }
@@ -2054,7 +2021,7 @@ fn main() -> anyhow::Result<()> {
         // The physics lives in this process: the channel is drained right after
         // the event and a read is served synchronously. FlightGear replays go to
         // a thread (one HTTP POST per binding).
-        let (tx, rx) = std::sync::mpsc::channel::<interact::FdmRequest>();
+        let (tx, rx) = std::sync::mpsc::channel::<interact::FdmCommand>();
         let replay = fg_client.clone().map(interact::FgReplay::spawn);
         let physics = interact::Physics {
             fg: replay.as_ref().map(|r| r.sender()),
@@ -2114,7 +2081,7 @@ fn main() -> anyhow::Result<()> {
         let mut reads: Vec<String> = Vec::new();
         while let Ok(request) = rx.try_recv() {
             match request {
-                interact::FdmRequest::Set(path, value) => {
+                interact::FdmCommand::Set(path, value) => {
                     if let Some(f) = fdm.as_mut() {
                         f.set(&path, value)?;
                         match f.get(&path) {
@@ -2126,7 +2093,9 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                interact::FdmRequest::Read(paths) => reads.extend(paths),
+                interact::FdmCommand::Read(paths) => reads.extend(paths),
+                // This diagnostic path has no scripts: nothing to forward.
+                interact::FdmCommand::Script(_) => {}
             }
         }
         // The control is drawn from these values: read them and put them in the
@@ -3044,104 +3013,6 @@ fn jsbsim_config(
             args.fdm_rate.max(1)
         },
     })
-}
-
-/// Headless check of the FDM: run the physics, log the state once per second.
-///
-/// The schedule is the simplest thing that proves the chain end to end: brakes
-/// released, full throttle. A parked aircraft must start rolling and, from the
-/// runway, fly — if the numbers do not move, either the model did not load or
-/// the control socket is not reaching the FCS.
-fn run_fdm_probe(
-    fdm: &mut fg_sim::jsbsim::Jsbsim,
-    seconds: f64,
-    fdm_paths: &[String],
-) -> anyhow::Result<()> {
-    // Property discovery **before** the packet loop: 48 `get` on the control
-    // socket take time, and doing them inside the loop starves the UDP stream
-    // (the sim looks frozen: 6 packets in 12 s).
-    let mut published = 0usize;
-    if !fdm_paths.is_empty() {
-        // One synchronous `get` costs a tick: sample the list instead of reading
-        // hundreds of properties (the stream carries them all at run time).
-        let sample: Vec<&String> = fdm_paths.iter().take(48).collect();
-        for path in &sample {
-            if let Ok(Some(_)) = fdm.get(path) {
-                published += 1;
-            }
-        }
-        log::info!(
-            "FDM: {published}/{} sampled properties readable from the process (probe, of {})",
-            sample.len(),
-            fdm_paths.len()
-        );
-    }
-    let controls = fdm.controls();
-    let _ = controls.send(("fcs/left-brake-cmd-norm".into(), 0.0));
-    let _ = controls.send(("fcs/right-brake-cmd-norm".into(), 0.0));
-    let _ = controls.send(("fcs/throttle-cmd-norm".into(), 1.0));
-    let _ = controls.send(("propulsion/engine[0]/set-running".into(), 1.0));
-
-    let start = std::time::Instant::now();
-    let mut last = start;
-    let mut packets = 0u32;
-    let mut first: Option<fg_sim::net_fdm::NetFdm> = None;
-    while start.elapsed().as_secs_f64() < seconds {
-        match fdm.recv(std::time::Duration::from_millis(100)) {
-            Ok(Some(packet)) => {
-                packets += 1;
-                first.get_or_insert(packet);
-                if last.elapsed().as_secs_f64() >= 1.0 {
-                    last = std::time::Instant::now();
-                    log::info!(
-                        "FDM t={:4.1}s lat={:.6} lon={:.6} alt={:7.1} m agl={:5.1} m vcas={:6.1} kt hdg={:6.1} deg pitch={:5.1} deg gear={:.2} elev={:+.2} thr=1.0",
-                        start.elapsed().as_secs_f64(),
-                        packet.latitude_rad.to_degrees(),
-                        packet.longitude_rad.to_degrees(),
-                        packet.altitude_m,
-                        packet.agl_m,
-                        packet.vcas_kt,
-                        packet.psi_rad.to_degrees(),
-                        packet.theta_rad.to_degrees(),
-                        packet.gear_norm(),
-                        packet.elevator
-                    );
-                }
-            }
-            Ok(None) => {
-                if !fdm.is_running() {
-                    bail!("JSBSim è terminato: {}", fdm.log_path().display());
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let Some(first) = first else {
-        bail!(
-            "nessun pacchetto FGNetFDM in {seconds}s (log: {})",
-            fdm.log_path().display()
-        );
-    };
-    log::info!(
-        "FDM: {packets} pacchetti, stato finale alt={:.1} m vcas={:.1} kt",
-        fdm_last_alt(fdm).unwrap_or(first.altitude_m),
-        fdm_last_vcas(fdm).unwrap_or(first.vcas_kt)
-    );
-    Ok(())
-}
-
-fn fdm_last_alt(fdm: &mut fg_sim::jsbsim::Jsbsim) -> Option<f64> {
-    fdm.recv(std::time::Duration::from_millis(200))
-        .ok()
-        .flatten()
-        .map(|p| p.altitude_m)
-}
-
-fn fdm_last_vcas(fdm: &mut fg_sim::jsbsim::Jsbsim) -> Option<f32> {
-    fdm.recv(std::time::Duration::from_millis(200))
-        .ok()
-        .flatten()
-        .map(|p| p.vcas_kt)
 }
 
 fn parse_geod(s: &str) -> anyhow::Result<(f64, f64, f64)> {

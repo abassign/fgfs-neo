@@ -46,6 +46,17 @@ FlightGear (`test/abshot.sh`) vivono **fuori** da questo repository, nell'albero
 
 Licenza: GPL-2.0-or-later (vedi `LICENSE`), la stessa di FlightGear.
 
+## Documentazione
+
+| documento | contenuto |
+|---|---|
+| [`docs/adr/0004-modular-architecture.md`](docs/adr/0004-modular-architecture.md) | **architettura per la manutenzione AI-assisted**: porte e adattatori, un meccanismo per file, limiti di righe verificati da script, piano S0–S7 |
+| [`docs/adr/0005-one-tree-many-clients.md`](docs/adr/0005-one-tree-many-clients.md) | **l'albero delle proprietà come bus**: mappa dei moduli, tabella di proprietà dei sottoalberi, routing al posto del polling, milestone M1–M5 |
+| [`docs/compat-ledger.md`](docs/compat-ledger.md) | ogni workaround censito: dove vive, perché (misurato), test che lo copre, **condizione di rimozione** |
+| [`AGENTS.md`](AGENTS.md) | le regole che valgono per chiunque tocchi il codice (anche un agente) |
+| [`docs/nasal-rust.md`](docs/nasal-rust.md) · [`docs/interaction.md`](docs/interaction.md) · [`docs/world-precision.md`](docs/world-precision.md) | Nasal, cabina, precisione del mondo |
+| [`docs/renderer-2026.md`](docs/renderer-2026.md) · [`docs/backlog.md`](docs/backlog.md) · [`docs/adr/`](docs/adr/) | il piano di fondo, il lavoro aperto con le misure, le decisioni |
+
 ## Cosa fa oggi
 
 ```bash
@@ -626,6 +637,12 @@ Il renderer non linka JSBSim: lo **esegue** e gli parla con `FGNetFDM` su UDP
 (stato, 60 Hz) e con il socket `set`/`get` (comandi), cioè le due interfacce che
 JSBSim ha per un front-end visivo. Niente FFI, niente `unsafe`.
 
+Il processo è un **adattatore di una porta** (`fg_sim::live::SimLink`, ADR 0004):
+il viewer non sa se lo stato arriva da JSBSim, dal mirror websocket di FG o
+dall'httpd, e il loop (batching, sample-and-hold, classi di rate) è lo stesso per
+tutti. Sostituire il trasporto è un file nuovo in `crates/fg-sim/src/live/`, non
+una modifica all'applicazione.
+
 ```bash
 # prova headless: 8 s di fisica, stato una volta al secondo
 ./target/release/fgviewer --aircraft $HOME/fgfs-airplane/G91-R1B_HD/Models/G91-R1B.xml \
@@ -720,7 +737,7 @@ sinistra del G91): `assets/debug/parts/`.
 |---|---|
 | `crates/fg-scene` | tipi scena indipendenti dal renderer (`Mesh`, `Material`, `Aabb`) |
 | `crates/fg-assets` | loader dei formati FG: AC3D (`.ac`), OBJ da `decode_binobj` (tile BTG), albero XML dell'aereo con piano animazioni (`live`) |
-| `crates/fg-sim` | ponte con FG: `snapshot_tree` (una richiesta `/json/?d=N`) → stato + `PropMap` |
+| `crates/fg-sim` | **sorgenti di stato live dietro una porta** (`live::SimLink`: processo JSBSim, mirror websocket di FG, httpd, fake) + il loop di politica; `snapshot_tree` per le letture puntuali |
 | `crates/fg-render` | renderer wgpu: pipeline, upload, `DrawGroup` (matrice per gruppo, dynamic offset), render offscreen, readback PNG |
 | `crates/fgviewer` | CLI/bin: carica un `.ac`, renderizza, salva; finestra interattiva con stato live da FG |
 | `crates/fg-launcher` | launcher locale (server HTTP + pagina web): aereo, scena, camera, avvio renderer/FG, A/B, log e anteprima |

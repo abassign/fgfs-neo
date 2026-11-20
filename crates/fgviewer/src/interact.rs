@@ -27,18 +27,11 @@ use fg_props::Tree;
 
 use crate::pick::{Handle, Picker};
 
-/// What the window asks the FDM thread to do.
-#[derive(Clone, Debug)]
-pub enum FdmRequest {
-    /// Write a property (a cockpit click on a JSBSim input).
-    Set(String, f64),
-    /// Read these properties as soon as possible: after a control moves, it is
-    /// drawn at a **JSBSim output** (`...-battery-pos` is a lag filter fed by the
-    /// clicked input), so that value has to come back within a frame or two.
-    Read(Vec<String>),
-}
+/// What the window asks the live link to do: the port's command, not a shape of
+/// its own (ADR 0004 §2 — the app does not know the transport).
+pub use fg_sim::live::Command as FdmCommand;
 
-pub type FdmSender = std::sync::mpsc::Sender<FdmRequest>;
+pub type FdmSender = std::sync::mpsc::Sender<FdmCommand>;
 
 /// A binding to replay in FlightGear: the command and its arguments.
 pub type FgCommand = (String, Vec<(String, String)>);
@@ -185,7 +178,7 @@ impl<'a> Runner<'a> {
         match self.physics.fdm {
             Some(tx) => {
                 log::debug!("ask for {} FDM read-backs: {reads:?}", reads.len());
-                let _ = tx.send(FdmRequest::Read(reads));
+                let _ = tx.send(FdmCommand::Read(reads));
             }
             None if self.physics.fg.is_none() => log::warn!(
                 "the control is drawn from {}, which only a physics engine computes: run with --jsbsim or with FlightGear, or it cannot move",
@@ -223,7 +216,7 @@ impl<'a> Runner<'a> {
         for (path, value) in values {
             match self.physics.fdm {
                 Some(tx) => {
-                    if tx.send(FdmRequest::Set(path.clone(), value)).is_err() {
+                    if tx.send(FdmCommand::Set(path.clone(), value)).is_err() {
                         log::warn!("FDM channel closed, {path} not sent");
                     }
                 }

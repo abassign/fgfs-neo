@@ -12,6 +12,7 @@
 //! aircraft): run time, never compile time.
 
 pub mod jsbsim;
+pub mod live;
 pub mod mirror;
 pub mod net_fdm;
 pub mod paths;

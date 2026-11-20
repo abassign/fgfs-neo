@@ -143,6 +143,8 @@ grep -E "scene:|model:|aircraft placed|grounding:|livery:|dichiarate|adapter:|up
   sed 's/^/  /'
 
 echo
+"$HERE/scripts/scene-budget.sh" | sed 's/^/  /'
+
 echo "test.sh: immagine in $OUT"
 if [[ ${OPEN:-1} != 0 && ( -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ) ]]; then
   echo "test.sh: la apro con xdg-open (OPEN=0 per non farlo)"

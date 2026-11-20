@@ -53,8 +53,36 @@ Conseguenze pratiche, obbligatorie:
 
 - Rust stabile, edizione 2024, `rustfmt` e `clippy -D warnings` puliti.
 - **Niente `unsafe`** senza un ADR che ne spieghi necessità e invarianti.
+- **L'albero delle proprietà è il bus** (`docs/adr/0005-one-tree-many-clients.md`):
+  ogni altro modulo è un client con interfaccia dichiarata e, per la scrittura,
+  un sottoalbero dichiarato. Niente polling dell'albero, niente liste fisse di
+  proprietà: i cambi si instradano, e chi possiede un sottoalbero è scritto in
+  una tabella.
+- **Architettura: `docs/adr/0004-modular-architecture.md`**. Un crate = una
+  responsabilità, un file = un meccanismo. Le dipendenze ammesse sono nella
+  tabella dell'ADR e verificate da `scripts/check-layers.sh`.
 - `fg-scene` resta indipendente dal renderer (niente wgpu/OSG).
 - `fg-assets` produce solo `fg-scene`; i loader non conoscono wgpu.
+- **Ogni meccanismo sta dietro una porta** (`trait`) con un adattatore finto per
+  i test; il trasporto (processo JSBSim, websocket FG, in-process) non deve mai
+  comparire nel codice dell'applicazione.
+- **File: soft 500 righe, hard fail a 700** (`scripts/check-size.sh`). Un file
+  che supera il limite si spezza per meccanismo, non si rinomina.
+- **Ogni modulo inizia con l'intestazione-contratto**: riferimento FG, contratto
+  (input/output/invarianti), test che lo verifica, elenco di ciò che non è
+  supportato. È normativa, non commento.
+- **Niente percorsi di proprietà FG come stringhe sparse**: si nominano una volta
+  in un modulo `paths`/`names` del crate proprietario, con il file FG di
+  provenienza.
+- **Ordine di inizializzazione = quello di FG**: prima i file di proprietà, poi
+  le proprietà che l'FDM dichiara, poi il Nasal (`fg_init.cxx`: *"Initialize the
+  Nasal interpreter. Do this last"*). Sbagliarlo dà `getprop` → `nil` dove FG dà
+  un numero, e in Nasal `nil` in aritmetica è un errore, non 0. Regola,
+  misure e trappole in `docs/property-tree.md` §2.b.
+- **I workaround vivono in `compat/`, non accanto al meccanismo**, con una voce in
+  `docs/compat-ledger.md` (perché, misurato, test, condizione di rimozione).
+- **I test dei port sono contract test** (`tests/contract_*.rs`), eseguiti da ogni
+  adattatore, con fixture registrate: mai dipendenti da FG/JSBSim vivi.
 - `fg-render` è l'unico crate che parla con wgpu; il backend deve restare
   sostituibile (wgpu oggi, ash/Vulkan se servono mesh shader).
 - Niente OSG/OpenGL nel nuovo codice. FG/OSG si toccano solo per il bridge
@@ -73,8 +101,10 @@ Conseguenze pratiche, obbligatorie:
 
 ## Workflow AI
 
-1. Leggi `README.md`, `docs/adr/` e il punto F corrente di
-   `docs/renderer-2026.md`.
+1. Leggi `README.md`, `docs/adr/` (in particolare 0004) e il punto F corrente di
+   `docs/renderer-2026.md`. Prima di toccare un file, leggi la sua intestazione
+   e `docs/compat-ledger.md`: se il comportamento che vuoi cambiare è un
+   workaround censito, la condizione di rimozione è scritta lì.
 2. Scrivi prima il criterio di accettazione (test, screenshot, numero).
 3. Implementa la modifica più piccola che lo soddisfa.
 4. `cargo fmt`, `clippy`, `test`, `scripts/smoke.sh`.
@@ -91,6 +121,9 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./scripts/smoke.sh
+./scripts/nasal-diff.sh        # dopo ogni modifica a fg-nasal / bindings
+./scripts/nasal-bench.sh       # prestazioni: C contro Rust, stesso sorgente
+./scripts/nasal-parse.sh       # copertura del parser sui .nas veri
 ./scripts/precision-check.sh   # only if you touch cameras/transforms (C97)
 ```
 
