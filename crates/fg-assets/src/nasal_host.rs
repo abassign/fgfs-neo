@@ -1851,8 +1851,13 @@ impl NasalRuntime {
         // concatenazione è "non-scalar in string context" (errore vero del core,
         // non un bug dei moduli). Il posto canonico di questo elenco è il futuro
         // `fg-fgdata`; per ora sta qui, accanto a chi lo consuma.
-        let home = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".fgfs"))
+        // `FG_HOME` permette di puntare il profilo altrove: `fgdata/Nasal/`
+        // **scrive** in `<fg-home>/aircraft-data/<aereo>.xml` (timer 60 s di
+        // `aircraft.nas`), e per un test serve una cartella usa-e-getta invece
+        // del profilo vero. Default: `$HOME/.fgfs`, come FG.
+        let home = std::env::var_os("FG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".fgfs")))
             .unwrap_or_else(|| PathBuf::from("."));
         self.tree_mut(|tree| {
             let aircraft_name = aircraft

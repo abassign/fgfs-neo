@@ -3,6 +3,52 @@
 Items are kept here so they do not get lost; each one already has a measurement
 or a diagnosis behind it.
 
+## Stato a fine sessione (2026-11-20)
+
+**Fatto e verificato** (dettagli nei commit e in `docs/nasal-rust.md`):
+
+- struttura: `fg-sim` spezzato per meccanismo, porta `live::SimLink` (processo
+  JSBSim / mirror / httpd / fake), loop di politica fuori dal viewer; ADR 0004,
+  0005, 0006; `check-size`/`check-layers`/`check-all` come cancelli;
+- Nasal: corpus differenziale **17/17** contro l'oracolo C, **510/511** `.nas`
+  reali, locali in **slot**, namespace come **vista hash**, `bits`/`open`/`read`,
+  `io.stat` col layout di FG, `setlistener(initial)` **sincrona**,
+  `getChild(nome,0)`, `~=` su vettori, core di fgdata a **47 moduli / 110
+  listener / 3 028 proprietà**;
+- prestazioni Nasal: 2,0–4,3× → **1,5–3,1×** il C (misurate da
+  `scripts/nasal-bench.sh`), con il dirupo dei 2 000 globali (13,6× → 0,8×)
+  trovato da un caso sintetico.
+
+**In sospeso, in ordine di valore** (ognuno ha la sua evidenza sotto):
+
+| # | punto | dove |
+|---|---|---|
+| 1 | **regola dell'include**: le definizioni del file incluso appartengono al **modulo che include** (non al "chiamante generico": quella variante ombreggia `string` e rompe `std`). Da verificare con l'oracolo su un file incluso con un `var`, poi `std.Hash` | §3.0 |
+| 2 | **proprietà lato motore** che FG ha all'avvio e noi no (`controls.nas`, `hdr.nas`: «nil in numeric context») — è la lista che sblocca `view`/`dynamic_view` | §3 (nuovo) |
+| 3 | `route_manager.nas`: `registerFlightPlanDelegate` è API **C++** di FG (flight-plan), fuori dal perimetro dell'interprete | §3 |
+| 4 | accendere `--nasal-core` di default, **criterio**: 0 errori dei moduli e G91 a 0 callback fallite | §3 |
+| 5 | **menù** (`fg-menu` + `fg-command`): con il core acceso, `/sim/menubar` materializzato da fgdata, confronto uno-a-uno col dump di FG | ADR 0005 (M3) |
+| 6 | **router proprietà ↔ FDM** (ADR 0005 M4) e una sola rappresentazione per il renderer (M5) | ADR 0004/0005 |
+| 7 | `parser.rs` sopra le 1 000 righe: spezzare statement/espressioni | ADR 0005 §Progress |
+
+### Cache: cosa azzerare, e quando
+
+Sei cache nascondono sei classi di regressione. `./scripts/reset-cache.sh`
+(elenca cosa c'è; `--all` **sposta** in `/tmp/fg-cache-<data>`, non cancella):
+
+| cache | dimensione tipica | va azzerata quando |
+|---|---|---|
+| `~/.cache/fg-renderer/jsbsim/` (`*.seed`, `*-classes.json`, `*-unrunnable.txt`) | 92 MB | cambi il livello delle proprietà, la lista `<output>` o i seed. **`*-unrunnable.txt` per primo**: un verdetto negativo in cache nasconde un modello che ora partirebbe |
+| `assets/cache/livery/` | 33 MB | tocchi la regia Nasal di livrea/Canvas o i materiali |
+| `assets/cache/thumbs/` | 3,7 MB | cambi il browser dei pezzi |
+| `~/.fgfs/aircraft-data/*.xml` | 24 KB | provi `--nasal-core`: `fgdata/Nasal/aircraft.nas` **scrive** qui ogni 60 s. Per un test: `FG_HOME=/tmp/fg-home` (nuovo, ora rispettato da `load_core`) |
+| `/tmp/fgviewer-test-lowi.obj` | 1,7 MB | cambi il decoder o il tile (test.sh lo rigenera da solo) |
+| `scripts/size-baseline.txt` · `scripts/scene-baseline.txt` | — | **non sono cache di dati**: sono ratchet. Si abbassano quando si spezza un file; si alzano di un importo esatto e registrato in ADR |
+
+Regola d'oro per un A/B: **tutte** le cache nello stesso stato
+(`./scripts/reset-cache.sh --all`), altrimenti si confrontano due
+configurazioni, non due versioni.
+
 ## 1. Where JSBSim takes the 1.456 m gear height from (C99)
 
 Measured: the G91 rests with `h-agl = 4.7788 ft` (1.456 m) and that value does

@@ -81,6 +81,11 @@ Conseguenze pratiche, obbligatorie:
   misure e trappole in `docs/property-tree.md` §2.b.
 - **I workaround vivono in `compat/`, non accanto al meccanismo**, con una voce in
   `docs/compat-ledger.md` (perché, misurato, test, condizione di rimozione).
+- **Le cache si azzerano prima di un A/B** (`./scripts/reset-cache.sh --all`,
+  sposta, non cancella): sei cache nascondono sei classi di regressione, e la
+  più insidiosa è `*-unrunnable.txt` di JSBSim. In dettaglio `docs/backlog.md`
+  §"Cache: cosa azzerare, e quando"; per non toccare il profilo vero di FG:
+  `FG_HOME=/tmp/fg-home`.
 - **I test dei port sono contract test** (`tests/contract_*.rs`), eseguiti da ogni
   adattatore, con fixture registrate: mai dipendenti da FG/JSBSim vivi.
 - `fg-render` è l'unico crate che parla con wgpu; il backend deve restare
@@ -124,6 +129,7 @@ cargo test --workspace
 ./scripts/nasal-diff.sh        # dopo ogni modifica a fg-nasal / bindings
 ./scripts/nasal-bench.sh       # prestazioni: C contro Rust, stesso sorgente
 ./scripts/nasal-parse.sh       # copertura del parser sui .nas veri
+./scripts/reset-cache.sh       # cosa azzerare (ed elenco); --all sposta in /tmp
 ./scripts/precision-check.sh   # only if you touch cameras/transforms (C97)
 ```
 
