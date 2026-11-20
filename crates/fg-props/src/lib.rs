@@ -372,7 +372,17 @@ impl Tree {
     }
 
     /// Scrive il valore di un nodo e registra il cambiamento.
+    ///
+    /// Il valore è **convertito al tipo che il nodo ha già**
+    /// (`SGPropertyNode::setStringValue`: `"true"` su un BOOL è `true`, un numero
+    /// su uno STRING diventa testo); un nodo senza valore prende il tipo scritto.
+    /// Senza, `setprop("controls/gear/gear-down", "true")` — l'idioma di ogni
+    /// aereo FG — lasciava una stringa dove la fisica legge un numero (C163).
     pub fn set_node_value(&mut self, id: NodeId, value: PropValue) {
+        let value = match self.node(id).value.as_ref() {
+            Some(existing) => value.coerce(existing.type_name()),
+            None => value,
+        };
         let path = self.path_of(id);
         let created = self.node(id).value.is_none();
         let changed = self.node(id).value.as_ref() != Some(&value);
