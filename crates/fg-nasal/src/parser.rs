@@ -32,6 +32,10 @@ struct Parser {
     name: std::rc::Rc<str>,
     toks: Vec<Token>,
     pos: usize,
+    /// Tabella dei locali per funzione in corso di parsing: un nome è visibile
+    /// **solo dopo** il suo `var` (oracolo: `print(x); var x = 1;` è
+    /// "undefined symbol"), quindi si aggiunge mentre si scende.
+    scopes: Vec<Vec<Str>>,
 }
 
 /// Argomenti di una chiamata: posizionali e/o con nome (`nome: valore`).
@@ -53,6 +57,7 @@ pub fn parse_named(src: &str, name: &str) -> PResult<Vec<Stmt>> {
         name: std::rc::Rc::from(name),
         toks,
         pos: 0,
+        scopes: vec![Vec::new()],
     };
     let mut out = Vec::new();
     while !p.at(&Tok::Eof) {
@@ -146,17 +151,29 @@ impl Parser {
         let line = self.line();
         match self.peek().clone() {
             // `{ nome: … }` a inizio istruzione è una tabella, non un blocco
-            Tok::LBrace if self.starts_hash_literal() => Ok(Stmt::Expr(self.expr()?, line)),
+            Tok::LBrace if self.starts_hash_literal() => {
+                Ok(Stmt::Expr(Box::new(self.expr()?), line))
+            }
             Tok::LBrace => Ok(Stmt::Block(self.block()?)),
             Tok::Var => self.var_decl(),
             Tok::If => self.if_stmt(),
             Tok::While => {
                 self.advance();
                 self.expect(Tok::LPar, "'(' dopo while")?;
-                let cond = self.expr()?;
+                // `while (ETICHETTA; cond)`: il C lo accetta (codegen.c,
+                // genWhile: due parti separate da `;` = etichetta + condizione)
+                // e `fgdata/Nasal/tanker.nas` lo usa.
+                let label = if matches!(self.peek(), Tok::Sym(_)) && self.head_has_semis(1) {
+                    let name = self.symbol()?;
+                    self.expect(Tok::Semi, "';' dopo l'etichetta del ciclo")?;
+                    Some(name)
+                } else {
+                    None
+                };
+                let cond = Box::new(self.expr()?);
                 self.expect(Tok::RPar, "')'")?;
                 let body = self.body()?;
-                Ok(Stmt::While(cond, body, line))
+                Ok(Stmt::While(cond, body, label, line))
             }
             Tok::For => self.for_stmt(),
             Tok::Foreach | Tok::Forindex => self.foreach_stmt(),
@@ -165,7 +182,7 @@ impl Parser {
                 let value = if self.at(&Tok::Semi) || self.at(&Tok::RBrace) || self.at(&Tok::Eof) {
                     None
                 } else {
-                    Some(self.expr()?)
+                    Some(Box::new(self.expr()?))
                 };
                 Ok(Stmt::Return(value, line))
             }
@@ -179,7 +196,7 @@ impl Parser {
                 let label = self.optional_label();
                 Ok(Stmt::Continue(label, line))
             }
-            _ => Ok(Stmt::Expr(self.expr()?, line)),
+            _ => Ok(Stmt::Expr(Box::new(self.expr()?), line)),
         }
     }
 
@@ -188,6 +205,34 @@ impl Parser {
     /// `forindex (var i; lista)` e `forindex (OUTER; var i; lista)` sono
     /// indistinguibili guardando i primi due token: conta i `;` di primo livello
     /// fino alla parentesi che chiude la testa.
+    /// Ci sono almeno `want` `;` di primo livello nella testa del ciclo?
+    ///
+    /// Serve a distinguere `while (cond)` da `while (ETICHETTA; cond)` e
+    /// `for (init; test; step)` da `for (ETICHETTA; init; test; step)` prima di
+    /// consumare il primo simbolo.
+    fn head_has_semis(&self, want: usize) -> bool {
+        let mut depth = 0usize;
+        let mut semis = 0usize;
+        for tok in self.toks.iter().skip(self.pos) {
+            match &tok.tok {
+                Tok::LPar | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RPar | Tok::RBracket | Tok::RBrace => {
+                    if depth == 0 {
+                        return semis >= want;
+                    }
+                    depth -= 1;
+                }
+                Tok::Semi if depth == 0 => semis += 1,
+                Tok::Eof => return false,
+                _ => {}
+            }
+            if semis >= want {
+                return true;
+            }
+        }
+        semis >= want
+    }
+
     fn head_has_three_parts(&self) -> bool {
         let mut depth = 0usize;
         let mut semis = 0usize;
@@ -220,6 +265,11 @@ impl Parser {
 
     /// Corpo di un controllo: blocco o singola istruzione.
     fn body(&mut self) -> PResult<Vec<Stmt>> {
+        // Corpo vuoto: `if (x)` seguito solo da un commento e poi `}`
+        // (`repl.nas:358`). In Nasal non è un errore: il corpo non c'è.
+        if self.at(&Tok::RBrace) || self.at(&Tok::Eof) {
+            return Ok(Vec::new());
+        }
         if self.at(&Tok::LBrace) {
             self.block()
         } else {
@@ -254,11 +304,11 @@ impl Parser {
         let line = self.line();
         let first = self.var_expr()?;
         if !self.at(&Tok::Comma) {
-            return Ok(Stmt::Expr(first, line));
+            return Ok(Stmt::Expr(Box::new(first), line));
         }
         // Più `var` sulla stessa riga: in FG non è permesso (`var a = 1,
         // b = 2` è un errore di sintassi), lo accettiamo come sequenza.
-        let mut stmts = vec![Stmt::Expr(first, line)];
+        let mut stmts = vec![Stmt::Expr(Box::new(first), line)];
         while self.eat(&Tok::Comma) {
             let name = self.symbol()?;
             let value = if self.eat(&Tok::Assign) {
@@ -267,7 +317,7 @@ impl Parser {
                 None
             };
             stmts.push(Stmt::Expr(
-                Expr::VarDecl(VarBinding::One(name), value),
+                Box::new(Expr::VarDecl(VarBinding::One(name), value)),
                 line,
             ));
         }
@@ -291,12 +341,37 @@ impl Parser {
         } else {
             VarBinding::One(self.symbol()?)
         };
-        let value = if self.eat(&Tok::Assign) {
-            Some(Box::new(self.assignment()?))
-        } else {
-            None
-        };
-        Ok(Expr::VarDecl(binding, value))
+        // `var x = e` è la forma normale; gli operatori composti (`var x -= e`,
+        // `bk117-b2/Nasal/fcs.nas`) sono "dichiara" seguito dall'assegnamento,
+        // come nel C (che poi fallisce a runtime con "undefined symbol z").
+        match self.assign_op() {
+            Some(AssignOp::Set) => {
+                self.advance();
+                let value = Box::new(self.assignment()?);
+                // Il locale esiste **dopo** il suo inizializzatore (oracolo:
+                // `print(x); var x = 1;` è "undefined symbol").
+                self.declare_binding(&binding);
+                Ok(Expr::VarDecl(binding, Some(value)))
+            }
+            Some(op) => {
+                let VarBinding::One(name) = binding.clone() else {
+                    return Err(ParseError {
+                        msg: "operatore composto dopo var multipla".into(),
+                        line: self.line(),
+                    });
+                };
+                self.advance();
+                let value = self.assignment()?;
+                Ok(Expr::Seq(vec![
+                    Expr::VarDecl(binding, None),
+                    Expr::Assign(op, LValue::Local(name), Box::new(value)),
+                ]))
+            }
+            None => {
+                self.declare_binding(&binding);
+                Ok(Expr::VarDecl(binding, None))
+            }
+        }
     }
 
     fn if_stmt(&mut self) -> PResult<Stmt> {
@@ -304,12 +379,12 @@ impl Parser {
         self.advance(); // if
         let mut arms = Vec::new();
         self.expect(Tok::LPar, "'(' dopo if")?;
-        let cond = self.expr()?;
+        let cond = Box::new(self.expr()?);
         self.expect(Tok::RPar, "')'")?;
         arms.push((cond, self.body()?));
         while self.eat(&Tok::Elsif) {
             self.expect(Tok::LPar, "'(' dopo elsif")?;
-            let c = self.expr()?;
+            let c = Box::new(self.expr()?);
             self.expect(Tok::RPar, "')'")?;
             arms.push((c, self.body()?));
         }
@@ -325,6 +400,14 @@ impl Parser {
         let line = self.line();
         self.advance(); // for
         self.expect(Tok::LPar, "'(' dopo for")?;
+        // `for (ETICHETTA; init; test; step)`: quattro parti invece di tre.
+        let label = if matches!(self.peek(), Tok::Sym(_)) && self.head_has_semis(3) {
+            let name = self.symbol()?;
+            self.expect(Tok::Semi, "';' dopo l'etichetta del ciclo")?;
+            Some(name)
+        } else {
+            None
+        };
         let init = if self.at(&Tok::Semi) {
             self.advance();
             None
@@ -336,17 +419,17 @@ impl Parser {
         let cond = if self.at(&Tok::Semi) {
             None
         } else {
-            Some(self.expr()?)
+            Some(Box::new(self.expr()?))
         };
         self.expect(Tok::Semi, "';' nella testa del for")?;
         let step = if self.at(&Tok::RPar) {
             None
         } else {
-            Some(self.expr()?)
+            Some(Box::new(self.expr()?))
         };
         self.expect(Tok::RPar, "')'")?;
         let body = self.body()?;
-        Ok(Stmt::For(init, cond, step, body, line))
+        Ok(Stmt::For(init, cond, step, body, label, line))
     }
 
     /// `foreach (x; vettore)` / `forindex (i; vettore)`.
@@ -365,14 +448,20 @@ impl Parser {
             None
         };
         let target = if self.eat(&Tok::Var) {
-            // `foreach (var x; …)` è la forma usata negli aerei
-            LValue::Local(self.symbol()?)
+            // `foreach (var x; …)` è la forma usata negli aerei: è un locale
+            let name = self.symbol()?;
+            let slot = self.declare_local(&name);
+            if slot == u16::MAX {
+                LValue::Local(name)
+            } else {
+                LValue::Slot(slot)
+            }
         } else {
             let raw = self.expr()?;
             self.lvalue_from_expr(raw)?
         };
         self.expect(Tok::Semi, "';' nella testa del ciclo")?;
-        let iter = self.expr()?;
+        let iter = Box::new(self.expr()?);
         self.expect(Tok::RPar, "')'")?;
         let body = self.body()?;
         Ok(if by_index {
@@ -390,9 +479,9 @@ impl Parser {
         self.assignment()
     }
 
-    fn assignment(&mut self) -> PResult<Expr> {
-        let lhs = self.ternary()?;
-        let op = match self.peek() {
+    /// L'operatore di assegnamento davanti, se c'è (`=`, `+=`, `-=`, …).
+    fn assign_op(&self) -> Option<AssignOp> {
+        match self.peek() {
             Tok::Assign => Some(AssignOp::Set),
             Tok::PlusEq => Some(AssignOp::Add),
             Tok::MinusEq => Some(AssignOp::Sub),
@@ -403,7 +492,12 @@ impl Parser {
             Tok::BitOrEq => Some(AssignOp::BitOr),
             Tok::BitXorEq => Some(AssignOp::BitXor),
             _ => None,
-        };
+        }
+    }
+
+    fn assignment(&mut self) -> PResult<Expr> {
+        let lhs = self.ternary()?;
+        let op = self.assign_op();
         if let Some(op) = op {
             self.advance();
             let target = self.lvalue_from_expr(lhs)?;
@@ -413,10 +507,62 @@ impl Parser {
         Ok(lhs)
     }
 
+    /// Un simbolo come espressione: **slot** se è un locale della funzione in
+    /// corso di parsing, altrimenti nome (percorso dinamico: chiusure, globali).
+    fn name_expr(&self, name: Str) -> Expr {
+        // Fuori da una funzione (chunk di primo livello) i `var` sono globali
+        // del chunk e restano dinamici: gli slot sono una cosa delle chiamate.
+        if self.scopes.len() < 2 {
+            return Expr::Var(name);
+        }
+        match self
+            .scopes
+            .last()
+            .and_then(|s| s.iter().position(|n| *n == name))
+        {
+            Some(i) => Expr::Local(i as u16),
+            None => Expr::Var(name),
+        }
+    }
+
+    /// Dichiara i nomi di un `var` (uno o lo spacchettamento `var (a, b)`).
+    fn declare_binding(&mut self, binding: &VarBinding) {
+        match binding {
+            VarBinding::One(name) => {
+                self.declare_local(name);
+            }
+            VarBinding::Unpack(names) => {
+                for n in names {
+                    self.declare_local(n);
+                }
+            }
+        }
+    }
+
+    /// Dichiara un locale (dopo il suo inizializzatore) e torna lo slot.
+    fn declare_local(&mut self, name: &Str) -> u16 {
+        // Vedi `name_expr`: nel chunk non si dichiara nulla di statico.
+        if self.scopes.len() < 2 {
+            return u16::MAX;
+        }
+        let scope = self.scopes.last_mut().expect("scope");
+        match scope.iter().position(|n| n == name) {
+            Some(i) => i as u16,
+            None => {
+                scope.push(name.clone());
+                (scope.len() - 1) as u16
+            }
+        }
+    }
+
     /// Converte un'espressione in destinazione (`genLValue`).
     fn lvalue_from_expr(&mut self, e: Expr) -> PResult<LValue> {
         match e {
-            Expr::Var(name) => Ok(LValue::Symbol(name)),
+            Expr::Var(name) => Ok(match self.name_expr(name.clone()) {
+                Expr::Local(i) => LValue::Slot(i),
+                _ => LValue::Symbol(name),
+            }),
+            Expr::Local(i) => Ok(LValue::Slot(i)),
             // `arg` è una variabile come le altre (arg = arg[0])
             Expr::Arg => Ok(LValue::Symbol(Str::from("arg"))),
             // `(a, b) = …`
@@ -624,7 +770,14 @@ impl Parser {
                 };
                 named.push((key, value));
             } else {
-                pos.push(self.expr()?);
+                // casella vuota in una chiamata (`f(1,,3)`): vale nil — è la
+                // forma che gli aerei usano per saltare un parametro
+                // (`setlistener(path, cb,, 0)`), e il C la accetta.
+                pos.push(if self.at(&Tok::Comma) || self.at(&Tok::RPar) {
+                    Expr::Nil
+                } else {
+                    self.expr()?
+                });
             }
             if self.eat(&Tok::Comma) {
                 if self.at(&Tok::RPar) {
@@ -666,11 +819,16 @@ impl Parser {
                 Ok(match &*name {
                     "me" => Expr::Me,
                     "arg" => Expr::Arg,
-                    _ => Expr::Var(name),
+                    _ => self.name_expr(name),
                 })
             }
             Tok::LPar => {
                 self.advance();
+                // `()` è un'espressione che vale nil (verificato con l'oracolo:
+                // `var y = ();` dà nil). Serve a `return();` di local_weather.nas.
+                if self.eat(&Tok::RPar) {
+                    return Ok(Expr::Nil);
+                }
                 let first = self.expr()?;
                 if self.at(&Tok::Comma) {
                     // lista comma: `(1, 2)` vale un vettore (genCommaList)
@@ -711,6 +869,11 @@ impl Parser {
                 self.expect(Tok::RBracket, "']'")?;
                 Ok(Expr::Vec(items))
             }
+            // I cicli sono espressioni che valgono nil: `var x = foreach (…) …`
+            // (weather_scenario.nas). Il valore lo decide l'interprete.
+            Tok::Foreach | Tok::Forindex => Ok(Expr::Stmt(Box::new(self.foreach_stmt()?))),
+            Tok::While => Ok(Expr::Stmt(Box::new(self.statement()?))),
+            Tok::For => Ok(Expr::Stmt(Box::new(self.statement()?))),
             Tok::LBrace => {
                 self.advance();
                 let mut items = Vec::new();
@@ -771,6 +934,10 @@ impl Parser {
         let mut params = Vec::new();
         let mut defaults = Vec::new();
         let mut rest = None;
+        // Un nuovo scope di funzione: i parametri sono i primi slot, poi i `var`
+        // del corpo. `local`/`arg` restano nomi dinamici (li mette l'interprete
+        // nel namespace dei `vars`).
+        self.scopes.push(Vec::new());
         // `func { … }` senza lista di argomenti è valido (arglist opzionale
         // in codegen.c: `if (arglist)`), così come `func expr` / `func m.f()`.
         if !self.at(&Tok::LPar) {
@@ -783,11 +950,13 @@ impl Parser {
             } else {
                 Vec::new() // `func` senza corpo: dichiarazione vuota
             };
+            let locals = std::rc::Rc::new(self.scopes.pop().expect("scope"));
             return Ok(Expr::Func(Rc::new(FuncDef {
                 src: self.name.clone(),
                 params,
                 defaults,
                 rest,
+                locals,
                 body,
                 line,
             })));
@@ -811,8 +980,9 @@ impl Parser {
                 } else {
                     None
                 };
-                params.push(name);
+                params.push(name.clone());
                 defaults.push(default);
+                self.declare_local(&name);
                 if self.eat(&Tok::Comma) {
                     continue;
                 }
@@ -830,11 +1000,13 @@ impl Parser {
         } else {
             Vec::new() // `update: func()` = dichiarazione senza corpo
         };
+        let locals = std::rc::Rc::new(self.scopes.pop().expect("scope"));
         Ok(Expr::Func(Rc::new(FuncDef {
             src: self.name.clone(),
             params,
             defaults,
             rest,
+            locals,
             body,
             line,
         })))
@@ -856,7 +1028,10 @@ mod tests {
     fn precedence_is_nasal_not_c() {
         // `or` lega più stretto di `|`, `~` è concatenazione binaria
         let st = ok("a = 1 | 2 or 3;");
-        let Stmt::Expr(Expr::Assign(_, _, rhs), _) = &st[0] else {
+        let Stmt::Expr(boxed, _) = &st[0] else {
+            panic!("non è un'espressione")
+        };
+        let Expr::Assign(_, _, rhs) = &**boxed else {
             panic!("atteso assegnazione");
         };
         let Expr::Binary(BinOp::BitOr, _, right) = rhs.as_ref() else {

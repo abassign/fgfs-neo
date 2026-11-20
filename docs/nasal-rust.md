@@ -81,17 +81,286 @@ BUILD=1 ./scripts/nasal-diff.sh   # ricompila l'oracolo dai sorgenti
 
 Stato al primo giro:
 
-| misura | risultato |
+| misura | risultato (2026-11-20) |
 |---|---|
-| corpus semantico (`test/nasal/*.nas`, 6 file) | **6/6 identici al C** (stdout + codice d'uscita) |
-| `.nas` degli aerei + `fgdata/Nasal` (455 file che il C accetta) | **445/455 parsati** (97.8%) |
+| corpus semantico (`test/nasal/*.nas`) | **15/15 identici al C** (stdout + codice d'uscita) |
+| `.nas` degli aerei + `fgdata/Nasal` (511 file) | **510/511 parsati**; l'unico rifiutato (`canvas/gui/widgets/Frame.nas`, `func(;)`) è rifiutato **anche dal C** |
 | test unitari `cargo test -p fg-nasal` | 19 |
 
-I 10 file che restano usano costrutti marginali (stringhe triple, `while`
-a due parti, `foreach` a tre parti, una riga di un copione rotto).
+I sette costrutti che mancavano sono implementati e fissati dai corpus 07-15
+(ognuno verificato con l'oracolo prima e dopo): argomenti saltati `f(1,,3)`,
+assegnamenti composti (`var x -= e`), etichette di ciclo
+(`while (ETICHETTA; cond)`, `for (ETICHETTA; …)`), stringhe triple, letterali
+stringa **adiacenti** (`"ab" "cd"`), corpo vuoto (`if (x)` senza istruzioni),
+`()`/`return()`, e cicli in posizione di espressione (`var x = foreach (…) …`).
 
-Dimensione del porting: ~4.000 righe Rust in `crates/fg-nasal` (contro ~7.500
-righe di C, che includono GC, threading, iolib/unixlib/utf8lib non portati).
+Due divergenze note, misurate:
+
+- `break(ETICHETTA)` in questa Nasal **non si risolve** (`codegen.c`:
+  "bad break/continue label"); noi la risolviamo. È un sovrainsieme che nessuno
+  script usa (il corpus 09 non lo contiene, perché l'oracolo lo rifiuta);
+- il **valore** che un ciclo-espressione lascia nel `var` non è specificato in
+  modo utile (il C a volte lascia nil, a volte no): il corpus 15 copre la sola
+  forma che gli script usano davvero (`weather_scenario.nas`, con un `return`
+  dentro il ciclo).
+
+### 2.b Prestazioni (misurate, non stimate)
+
+`./scripts/nasal-bench.sh` esegue **lo stesso sorgente** nei due interpreti e
+riporta il migliore di N giri (`REPS`). Numeri su questa macchina (7900X3D,
+rilascio, 2026-11-20), prima e dopo il lavoro di ottimizzazione:
+
+| benchmark | C (ms) | Rust prima | Rust dopo | C/Rust dopo |
+|---|---:|---:|---:|---:|
+| 200 000 chiamate di funzione | 39 | 127 | 78 | 1.53 |
+| 300 000 iterazioni con rami | 25 | 108 | 74 | 2.96 |
+| 20 000 insert/lookup su hash | 9 | 18 | 15 | 1.67 |
+| 50 000 append + 100 000 iterazioni | 11 | 38 | 26 | 2.36 |
+| 20 000 concatenazioni di stringhe | 4 | 8 | 6 | 1.50 |
+| `fib(24)` ricorsivo | 17 | 59 | 35 | 2.06 |
+
+Cosa è cambiato (ogni voce con la sua misura):
+
+1. **Identificatori internati nel lexer**: una sola `Rc<str>` per nome distinto in
+   un sorgente, così il confronto nei namespace parte da `Rc::ptr_eq`.
+2. **Frame di chiamata come vettore**, non `HashMap`: 2-5 nomi, scansione lineare
+   e nessuna allocazione per chiamata. Da sola: −35% complessivo
+   (chiamate 127→80, ricorsione 59→45, vettori 38→24).
+3. **`EvalErr` in scatola**: era 72 byte, e quel tipo è il valore di ritorno di
+   **ogni** `eval`; ora `Result` sta in 40. (Miglioramento misurato: piccolo, ma
+   il tipo è al centro del ciclo caldo.)
+4. **`Stmt` da 168 a 88 byte** (espressioni grandi in scatola): nessun guadagno
+   misurabile — l'AST era già in cache — ma memoria dimezzata e nessuna regressione:
+   resta, con una guardia (`crates/fg-nasal/tests/layout.rs`) che impedisce di
+   tornare indietro.
+5. **LTO sottile + una codegen unit** nel profilo `release`: chiamate 80→69,
+   ricorsione 45→34. Misurato anche sul renderer (`test.sh`): frame 9.3→6.5 ms,
+   submit p50 2.6→2.3 ms, quindi non è un guadagno solo di Nasal.
+6. **Il dirupo dei namespace grandi**: con 2 000 globali (come in `Nasal/*.nas` o
+   nelle costanti di un aereo) un ciclo costava **668 ms** dove il C ne mette 49,
+   perché il frame di *chunk* era un vettore con scansione lineare. Ora `Vars` è
+   **ibrido**: vettore finché è piccolo, promozione a mappa oltre 64 nomi. Lo
+   stesso ciclo: **41 ms** (0,8× del C).
+
+### 2.c Locali in slot (secondo ciclo, stesso giorno)
+
+Il passo successivo era la risoluzione statica dei locali (`OP_LOCAL` del C):
+un'uscita verificata prima con l'oracolo, perché le regole di scope di Nasal
+non sono quelle di C o di Rust:
+
+| regola (misurata con `nasal-bin`) | conseguenza |
+|---|---|
+| `print(x); var x = 1;` → **"undefined symbol: x"** | un locale è visibile solo **dopo** il suo `var`: la tabella dei locali si riempie scendendo |
+| una chiusura legge e **scrive** il locale della funzione esterna (`n += 1` dentro `func()`) | il percorso dinamico deve trovare i locali dei frame **esterni**, per nome |
+| un locale ombreggia un globale | la risoluzione statica ha la precedenza |
+| `var` in un ciclo | stesso slot, ridefinito a ogni giro |
+
+Disegno: il parser tiene una pila di tabelle (`params` + `var` in ordine di
+dichiarazione, per funzione) e risolve `Expr::Local(slot)` / `LValue::Slot(slot)`
+per i nomi già dichiarati; il frame di una chiamata ha uno **slot array** e la
+tabella dei nomi, che serve solo al percorso dinamico (chiusure). Il livello di
+**chunk** resta dinamico: lì i `var` sono globali di script e il namespace è
+grande (è il caso che usa la promozione a mappa).
+
+Effetto misurato sullo **stesso** lavoro, dentro e fuori una funzione
+(`test/nasal-bench/02-loop.nas` contro `07-locali.nas`):
+
+| | C (ms) | Rust (ms) | C/Rust |
+|---|---:|---:|---:|
+| ciclo al livello di chunk | 25 | 78 | 3.12 |
+| stesso ciclo in un corpo di funzione | 26 | 65 | **2.50** |
+
+Cioè **−20%** quando i locali sono slot, che è la forma in cui girano gli script
+veri (listener, timer, procedure). Il corpus `test/nasal/16-scope-locali.nas`
+fissa le quattro regole qui sopra, compreso l'errore "undefined symbol" con la
+catena `called from:` (che ora `nasal-rs` stampa come il C).
+
+E una nota di onestà: i benchmark a livello di chunk (`01`-`06`) **non** sono
+migliorati con questo passo — misurano l'altro caso. Il guadagno c'è, ma va
+letto nel banco giusto.
+
+Lettura del divario che resta (1,5-3×): il C compila in **byte-code** con una
+pila di operandi contigua e un GC a copia; noi camminiamo l'AST con `Rc` e
+`Box` — un `eval` ricorsivo per nodo, con il match sul tag e un salto di puntatore
+per figlio. Chiudere del tutto quel divario vuol dire compilare in byte-code, che
+è un progetto a sé (e il documento sceglie l'AST per manutenibilità). Il passo intermedio (risoluzione dei locali in slot) è **fatto** (2.c); il
+prossimo, se servirà, è dare gli slot anche ai **chunk** di primo livello (serve
+`parse` che restituisca la tabella dei locali e l'export dei moduli che legga gli
+slot), oppure compilare in byte-code.
+
+## 2.d Il bootstrap di FG: i moduli core (`--nasal-core`)
+
+FlightGear carica `$FG_ROOT/Nasal` in due passi (`NasalSys.cxx`,
+`loadScriptDirectory`): prima i file di `loadpriority.xml` (14), poi **tutti**
+gli altri `.nas` della cartella, ognuno come *modulo*. Le regole che contano, e
+che abbiamo scoperto una per una (misurate con l'oracolo C e con i log del G91):
+
+| regola di FG | cosa succede se non la si rispetta |
+|---|---|
+| `createModule()` esegue il file in `_globals[module]`, e per il modulo **`globals`** quella entry *è* `_globals` stessa (riferimento circolare) | con un namespace separato, `values`, `min`, `max`, `cmdarg` definiti in `globals.nas` non sono simboli globali: `multiplayer.nas` muore su `values` |
+| `iolib` espone `stat`, `readln` **anche** come globali (`io.nas` chiama `stat(file)`) | primo errore del core: `undefined symbol: stat` |
+| `aircraft` **non è un builtin**: è il modulo `aircraft.nas` (hash con `tyresmoke_system`, `rain`, …) | uno stub nostro che restituiva `nil` lo ombreggiava: `aircraft.tyresmoke_system` → "Type func is not an object" |
+| `props.Node` di fgdata tiene il ghost in `_g` e chiama le primitive come `_getNode(me._g, arg)` | senza `_g` e senza la convenzione "ghost come primo argomento" il `props.Node` scritto in Nasal non funziona |
+| FG imposta `/sim/fg-root`, `/sim/fg-home` prima degli script | `modules.nas` fa `getprop("/sim/fg-root") ~ "/Nasal/modules/"`: con `nil` è "non-scalar in string context" |
+
+Cosa è implementato (2026-11-20): il namespace condiviso per il modulo
+`globals`, `stat`/`readln` globali, via lo stub `aircraft`, `/sim/fg-root` e
+`/sim/fg-home` in `load_core`, `setlistener` che accetta **un nodo** oltre a un
+percorso (`debug.nas` lo fa), `Node._g`.
+
+Altre tre regole scoperte nella seconda passata (tutte con la loro misura):
+
+| regola di FG | cosa rompeva |
+|---|---|
+| `createModule` **riusa** l'hash del modulo se esiste (i moduli scritti in C: `props`, `io`, `math`, `string`, `bits`, `canvas`): il file Nasal lo *arricchisce* | sostituendolo, `math.nas` cancellava `math.round` → "No such member: round" in `phi.nas` |
+| `call(f, **vettore**, me, ns)` (`lib.c` `f_call`): il secondo argomento è il vettore degli argomenti, il terzo `me`, il quarto un namespace | noi passavamo il vettore come argomenti posizionali: `props.nas` fa `call(props.globals.getNode, arg, props.globals)` e `me` arrivava `nil` → `me._g` |
+| un errore **dentro** una funzione si attribuisce al file in cui è definita | si riportava `std.nas` (l'ultimo `io.include`) con la riga di un commento: diagnosi inutile |
+
+E un bug nostro, non di FG: `static_name` faceva da **seconda lista** di nomi
+ammessi accanto a quella di `install`; aggiunsi `stat`/`readln` solo alla prima e
+i due builtin ebbero nome **vuoto** ("funzione Nasal non legata: "). Ora il nome
+si memorizza e basta, e l'ignoranza dei metodi Canvas che non disegniamo è decisa
+al punto di chiamata, con il contatore `canvas_ignored` che la rende visibile.
+
+Stato misurato (G91, `--fdm-seconds 1`), dopo le due passate:
+
+| | script | errori | callback fallite | listener | proprietà |
+|---|---:|---:|---:|---:|---:|
+| default (core spento) | 22 | 4 | 1 | 32 | 2 779 |
+| `--nasal-core` | 23 | 7 | 3 | **58** | **2 955** |
+
+Quindi il core *funziona* ma non è ancora pulito. **La flag resta spenta di
+default** finché quel conto non torna a 0: accenderla ora cambierebbe il
+comportamento di ogni aereo senza un guadagno garantito.
+
+Il prossimo ostacolo è **strutturale** e va deciso, non rattoppato: `caller()`
+deve restituire il **namespace del chiamante**, e in FG un namespace *è un hash*
+(`f_caller` in `lib.c` restituisce `frame->locals`). Da noi un frame è un
+`Rc<Frame>` con slot e `vars`, non un `Value::Hash`: `fgdata/Nasal/io.nas` fa
+`contains(caller()[0], module)` per non ricaricare un modulo, e senza quella
+capacità `io.include` si ferma. Le due strade, da decidere in un ADR:
+
+1. esporre il frame come **vista hash** (`Value::Hash` che condivide lo storage
+   del frame) — è il modello di FG, e sblocca anche `closure`, `caller`,
+   `debug.local`, `bind`;
+2. tenere i due tipi e dare a `caller()` solo un hash **di sola lettura**
+   costruito al volo (copia) — più semplice, ma `contains(ns, x)` e le scritture
+   via `caller()` resterebbero divergenti.
+
+Gli altri due errori del core scendono da lì: `foreach enumeration of non-vector`
+in `modules.nas:346` (aspetta una lista dal namespace del chiamante) e
+`No such member: list` in `view.nas:593` (cascata di `multiplayer.nas`).
+
+## 2.e Namespace come hash (ADR 0006)
+
+`fgdata/Nasal/io.nas` non ha una funzione per leggere un file: ha `readfile`
+scritto in Nasal su `stat` + `bits.buf` + `open`/`read` + `bits.string`, e
+`include` che usa `caller()[0]` come **hash** per non ricaricare un modulo. Per
+questo il modello "il namespace di una funzione è un hash" (ADR 0006) non è un
+lusso: è la condizione per far girare *i loro* file.
+
+Implementato:
+
+- `value::Hash` ha due supporti: una mappa e una **vista su un `Frame`**
+  (`Hash::over_frame`), che legge i locali (slot, risolti al parse) e i `vars`
+  del frame e ci scrive dentro. È una proiezione, non una copia: non possono
+  divergere, e i guadagni degli slot restano (misurati: `07-locali` 2,46×);
+- `Interp` porta nella pila delle chiamate il namespace del **chiamante** e la
+  funzione, quindi `caller()` restituisce `[hash, func, sorgente, riga]` come
+  `lib.c`; sotto il primo frame c'è il contesto globale (in FG c'è sempre);
+- `bits.buf`/`bits.string` (i buffer binari, come vettori di byte) e
+  `open`/`read`/`close` (handle = percorso, lettura dall'inizio): è il minimo che
+  `io.nas` usa. `bits.value`/`bits.switch` (campi IEEE) rispondono "non legata",
+  quindi il limite si vede.
+
+Effetto: gli errori del core scendono da 3 a 3 ma **cambiano natura** — i primi
+due sono ora dentro il codice di fgdata che gira (`io.nas:91` `bind(...)`,
+`modules.nas:346`), non più su simboli mancanti. Il primo, in particolare, è
+`readfile` che torna `nil` (quindi `bind(nil, …)`): il posto è stretto e
+strumentato, è lì che si riparte.
+
+Nota di onestà: la vista hash rende `Hash::iter/keys/values` **per valore**
+(nessun riferimento prestabile da un `RefCell`); i consumatori raccolgono, e
+`scripts/nasal-bench.sh` non mostra regressioni fuori dal rumore.
+
+### 2.f Il resto del core (47 moduli) e i 7 che restano
+
+`loadScriptDirectory` di FG carica, dopo i 14 prioritari, **tutti** gli altri
+`.nas` della cartella (alfabetico, ognuno come modulo). Anche noi: 12 → **47
+moduli**, e con loro `aircraft`, `multiplayer`, `gui`, `canvas`, `menus`, …
+
+| | prima (solo prioritari) | ora (tutti) |
+|---|---:|---:|
+| moduli core eseguiti | 12 | **47** |
+| listener armati | 58 | **119** |
+| proprietà nell'albero | 2 955 | **3 028** |
+| moduli in errore | 3 | **7** |
+
+I 7 sono ora un elenco preciso, non un mistero:
+
+| modulo | errore | causa |
+|---|---|---|
+| `modules.nas` | `foreach` di non-vettore | `io.subdirectories()`, che **non esiste** né in questo `iolib.c` né nel C++ di FG: è una funzione rimossa e il blocco in `modules.nas` è commentato «a metà» (`#var _findModules = func() {` su una riga sola, il resto vivo). Da verificare contro FG vivo; probabilmente è un difetto di fgdata |
+| `view.nas` | `No such member: list` | `me.list` lo scrive `multiplayer.nas`, che dipende dall'ordine di caricamento; è una cascata |
+| `aircraft.nas` | non-scalar in string context (riga 356) | `getprop("/sim/aircraft") ~ ".xml"`: le proprietà `/sim/aircraft` e `/sim/aircraft-dir` ora le impostiamo prima del core (`load_core(fgdata, Some(<cartella aereo>))`) e la diagnosi è ancora aperta (la riga è la stessa, il valore non è ancora quello giusto) |
+| `dynamic_view.nas`, `emexec.nas` | `undefined symbol: aircraft` | cascate di `aircraft.nas` |
+| `emesary.nas` | `No such member: Hash` | `std.Hash` non c'è: `io.include` deve far atterrare i `var` del file incluso **nel namespace di chi include** (`std`) |
+| `route_manager.nas` | `registerFlightPlanDelegate` | funzione del C++ di FG (flight-plan), non implementata |
+
+**Esperimento riavvolto, con la prova dal C.** `code.c::naCall(ctx, func, argc,
+argv, obj, locals)` fa `ctx->fStack[0].locals = locals`: **il frame del chunk
+chiamato *è* l'hash passato**, e `lib.c::f_call` gli passa il 4° argomento
+(`callns`). Quindi `io.include` (`call(bind(code, ns, fn), [], nil, ns)`) esegue
+il file incluso **nel namespace del chiamante**: la mia prima prova era
+semanticamente giusta.
+
+Il fallimento che l'ha fatta riavvolgere («No such member: normpath») viene da
+altrove ed è ora identificato: `normpath` è definita in `fgdata/Nasal/string.nas`
+come **membro del modulo `string`** (`normpath = func(path) …` a livello di
+chunk), e `io.nas` la chiama come `string.normpath`. Non è un problema di chi
+possiede i `var` inclusi: è che `io.include` stesso (`io.nas:69`,
+`file = string.normpath(file)`) gira prima che quel membro sia raggiungibile in
+quel modo. La differenza tra i due stati andava misurata, non indovinata — e l'A/B è stato
+fatto, con l'interruttore `FG_NASAL_INCLUDE_NS=caller|module` in
+`builtins::bind` + `Interp::call_in`:
+
+| modalità | moduli core | elenco dei moduli in errore |
+|---|---:|---|
+| `module` (default) | 47 | 7: `modules`, `view`, `aircraft`, `dynamic_view`, `emesary` (**`std.Hash`**), `emexec`, `route_manager` |
+| `caller` | 46 | 8: come sopra, ma `emesary` diventa «undefined symbol: std» **e** `std.nas` si ferma su `io.nas:69` `string.normpath` |
+
+Cioè: la regola del C (eseguire l'incluso nel namespace del chiamante) è quella
+giusta, ma nel nostro albero oggi **rompe `std`**: `globals.string` esiste senza
+il membro `normpath` proprio quando `io.include` lo usa. Quel membro lo definisce
+`fgdata/Nasal/string.nas` (assegnazione senza `var`, quindi membro del modulo
+`string`): la domanda aperta è *quando* e *dove* quell'assegnazione atterra nel
+nostro caso. Il default resta `module` (meno errori) e l'A/B resta disponibile
+con l'ambiente, per rifarlo identico dopo la correzione.
+
+### 2.g Il numero di mesh è una misura (e un falso allarme utile)
+
+Durante i test la scena del G91 è passata da 1 760 a 3 223 mesh. Attribuito:
+
+| esecuzione | mesh |
+|---|---:|
+| `./test.sh` (modello **ridotto**, 6 `--skip`) | 1 760 |
+| `./test.sh FULL=1` (`/tmp` completo: cabina, serbatoi, accessori) | 3 223 |
+| `./test.sh EXTRA=--no-nasal` (ridotto) | 1 760 |
+
+Il salto **non era del renderer né del Nasal**: `scripts/check-all.sh FULL=1`
+esportava `FULL=1` anche a `test.sh`, che quindi caricava l'aereo completo. Il
+numero "prima" (1 760) e quello "dopo" (3 223) erano due modelli diversi — un
+errore di *harness*, non di codice. Corretto in due punti: `check-all` ora passa
+`FULL=0` a `test.sh` (lì `FULL` significa "fai anche i test lenti", non "aereo
+completo") e `scripts/scene-budget.sh` tiene **due baseline** (ridotto e
+completo) e avvisa oltre il 5%.
+
+Resta un dato vero, misurato a parte: la regia Nasal **riempie** lo stato della
+livrea (`/sim/G91/liveries/active/*`: 38 proprietà con Nasal, 12 senza, con
+`id = 1` e i percorsi `pan_1_00*.dds`), e il modello ha sottoalberi `<model>`
+con `<condition>` su quei valori. Con il modello ridotto il conteggio resta
+stabile a 1 760; il controllo automatico c'è, così un salto vero — nel bene o
+nel male — si vede subito.
 
 ## 3. M2 (fatto): `fg-props` + binding FG
 

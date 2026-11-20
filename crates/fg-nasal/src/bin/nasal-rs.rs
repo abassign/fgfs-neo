@@ -54,10 +54,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(fg_nasal::EvalErr::Error(e)) => {
+            let e = *e;
             // L'uscita prodotta prima dell'errore va comunque emessa, come fa
             // nasal-bin (print scrive subito su stdout).
             print!("{}", it.out);
-            eprintln!("Runtime error: {}\n  at {}, line {}", e.msg, e.src, e.line);
+            // `render()` include la pila delle chiamate ("called from: …"),
+            // come il `nasal-bin` del C: stesso testo, stessa diagnosi.
+            eprintln!("{}", e.render());
             ExitCode::FAILURE
         }
     }

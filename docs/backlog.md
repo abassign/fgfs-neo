@@ -69,12 +69,63 @@ Four script errors remain on load (`Nasal: 22 script eseguiti, 4 errori`):
 | `phi.nas:573` | nil in numeric context | the PHI properties the FDM has not published (see §4) |
 | `LEMIR14.nas:223`, `load_modules.nas:142`, `SFOM_83A_01.nas:37`, `tyresmoke.nas:3` | `undefined symbol: DelayTime` / `modules`, `No such member: dump`, `tyresmoke_system` not a hash | fgdata/aircraft helpers the host does not provide yet |
 
-Two of them are a divergence from FlightGear and the fix is known:
-`props.Node` in FG wraps a possibly **null** `SGPropertyNode*`, so
-`getNode("missing", 0)` yields a handle whose reads are `nil`/0
-(`Scripting/nasal-props.cxx`, `f_getNode` → `propNodeGhostCreate(…, NULL)`), and
-`setlistener(path, cb, initial=1)` calls `cb` with the node
-(`Nasal/props.nas`: `props.globals.getNode(path, 1)`).
+**Fatto 2026-11-20** — le due divergenze non erano quelle che credevamo:
+
+- `getNode("missing", 0)` **non** è un handle nullo: `nasal-props.cxx:37` fa
+  `if (!ghost) return naNil();`. La teoria dell'handle era sbagliata, e
+  implementarla faceva girare all'infinito il ciclo `while` di `set_livery.nas`
+  (che termina su `!= nil`). Il test `a_missing_node_is_nil_not_a_handle` la
+  fissa; la regola è in `docs/property-tree.md` §2.b;
+- il vero guasto era l'**ordine**: gli script giravano su 954 proprietà, prima
+  che l'FDM dichiarasse le sue 1 855. `fg_init.cxx` dice
+  "Initialize the Nasal interpreter. Do this last"; ora anche noi. Insieme al
+  `setlistener` pubblico (che non creava il nodo per la chiamata `initial`, a
+  differenza del gemello `_setlistener`), le callback fallite sono passate da
+  **8 a 1**.
+
+### 2026-11-20 (seconda parte): il core Nasal di fgdata
+
+`--nasal-core` (fgdata `props/globals/std/io/debug/modules/geo/view/…`) è
+implementato meglio e **misurabile**: 57 listener (vs 32), 2 954 proprietà (vs
+2 779), `values`/`stat`/`aircraft` risolti. Le cinque regole di bootstrap
+scoperte e applicate sono in `docs/nasal-rust.md` §2.d. Restano, in ordine:
+
+0. **La semantica di `io.include`** — chi possiede i `var` del file incluso.
+   **A/B fatto** (`FG_NASAL_INCLUDE_NS=caller|module`, interruttore in
+   `builtins::bind` + `Interp::call_in`): `module` = 47 moduli / 7 errori;
+   `caller` = 46 / 8, perché `std.nas` si ferma su `io.nas:69`
+   `string.normpath` (e `emesary` passa da «`std.Hash` mancante» a «`std`
+   mancante», cascata). Il default resta `module`.
+   **Prossima misura**: subito dopo il modulo `string`, registrare le chiavi di
+   `globals.string` (un `log::debug` in `run_module` per `module == "string"`):
+   se `normpath` manca già lì, il difetto è in come l'assegnazione senza `var`
+   di `fgdata/Nasal/string.nas` viene esportata; se c'è, il difetto è
+   nell'`io.include` di `std.nas` che gira *prima*;
+1. **`caller()` deve dare il namespace del chiamante** — è il vero ostacolo:
+   in FG un frame *è* un hash (`lib.c`, `f_caller` → `frame->locals`) e
+   `io.nas:78` fa `contains(caller()[0], module)` per non ricaricare un modulo.
+   Serve un ADR: frame come vista hash (modello FG, sblocca anche `closure`,
+   `debug.local`, `bind`) oppure hash di copia in sola lettura;
+2. **`foreach enumeration of non-vector`** in `modules.nas:346` e **`No such
+   member: list`** in `view.nas:593`: cascate dello stesso punto (namespace del
+   chiamante) più `values()`/`sort` su un `me.data` che non è un vettore;
+3. **`non-scalar in string context`**, **`nil used in numeric context`** e
+   **`bad argument to props function (_getValue)`** nelle callback
+   (`<set-script>` del G91): ora la catena `called from:` dice dove, e vanno
+   distinte in "script difettoso" e "valore mancante" con l'oracolo.
+
+Fatti nella seconda passata (2026-11-20): namespace condiviso di `globals`,
+riuso dell'hash dei moduli C (`math.round`), `call(f, vettore, me, ns)` come
+`lib.c`, `stat`/`readln` globali, via lo stub `aircraft`, `setlistener` su nodo,
+`Node._g`, `/sim/fg-root`/`/sim/fg-home`, attribuzione del file negli errori
+dentro una funzione, e la rimozione della doppia lista dei nomi builtin.
+
+Quando quei tre sono chiusi, `--nasal-core` diventa il default (criterio: 0
+errori del core, G91 a 0 callback fallite) e i menù possono leggere
+`/sim/menubar` materializzato da fgdata invece che dal nostro `menu.rs`.
+
+Restano i **4 errori di caricamento**, che sono veri buchi nelle librerie Nasal
+di FG, non nell'albero:
 
 **Blocker found while implementing them**: as soon as those callbacks succeed,
 the run hangs inside `set_livery.nas:783` → `getActiveData()` → `createCanvas()`
@@ -87,6 +138,13 @@ the host never sets.
 
 Until then the G91 keeps its animation tree with 4 script errors, and the
 stand-alone FDM cannot start from its scripts (§4).
+
+**Confirmed again 2026-11-20**: the verdict is cached per model path
+(`~/.cache/fg-renderer/jsbsim/<aircraft>-<fdm_port>-<hash>-unrunnable.txt`, dated
+11:00), so `--jsbsim` refuses the G91 without even launching JSBSim. The headless
+gate `--fdm-seconds` now runs the **real** link and loop (the same code path as
+the window, `fgviewer/src/probe.rs`), so as soon as this section is fixed that
+command is the check to run.
 
 ## 4. Stand-alone FDM and the cockpit: the switches need JSBSim
 
@@ -107,13 +165,42 @@ physics. Without it a switch writes a property nobody reads, and the knob of the
 animation keeps its position — a cockpit that looks broken. `interact::Runner`
 now says that once per session instead of staying silent.
 
-The reason there is no FDM on the G91: its model reads properties only
-FlightGear's Nasal creates (§3), and the learning loop that seeds them cannot
-discover the offender any more (JSBSim aborts inside a `<script>` `<set>`
-without naming it). What did improve: the model's own `<output>` blocks (logging
-lists with those properties, plus a malformed `route[` path) used to abort the
-FDM *while loading the model* and are now dropped from the cache copy, and a
-stalled learning loop ends with a diagnosis in ~5 s instead of ~95 s.
+### 2026-11-20: the blocker was ours, and the FDM now runs
+
+Measured by splitting JSBSim's three error families over every cached log
+(`~/.cache/fg-renderer/jsbsim/*/jsbsim.log`), then checking each name against the
+aircraft's own XML:
+
+| family | count | meaning |
+|---|---|---|
+| `No node found for …` | 77 | the property is resolved **and does not exist** |
+| `The property … does not exist` | 2 | `FGPropertyValue::GetValue()` (`/instrumentation/tacan/in-range`, `/sim/G91/accessories/standIlluminators/intensity`) |
+| `No property by the name … has been defined` | 75 | **our `<output>` list** asked for it |
+
+Of the 77, **58 appear nowhere** in `G91-R1B-JSBSim.xml` or its `Systems/*.xml`:
+they are nodes the aircraft's *scripts* create (`props.globals.initNode` in
+`Nasal/load_modules.nas`, the PHI/autopilot/gauges namespaces) — paths we had
+collected from the animations and from `nasal_fdm_reads` and then asked JSBSim to
+stream. JSBSim validates `<output>` **while loading the model**, before any
+`--property` seed exists, so one such name aborted the whole FDM; the seed loop
+then chased a property the model never wanted. Eight more
+(`propulsion/engine[1..4]/n1|n2`) are our `engine_count` over-request: the G91 has
+one turbine and four **JATO rockets**, which have no spool.
+
+Fix (not a workaround): `fg_sim::jsbsim::keep_declared` filters the list against
+`declared_properties` before it becomes an `<output>`. Result on the first try,
+2026-11-20:
+
+```
+FDM: 517 properties asked; 382 are declared by the model, 135 are script-owned
+FDM: 1 CSV stream(s), fastest 128 Hz: 362 props on 5513
+FDM t= 1.0s lat=47.258835 lon=11.330978 alt=584.6 m agl=1.5 m gear=1.00
+```
+
+No learning-loop round was needed (the 312 defaults were enough). What remains
+for the G91 to *fly* is not data but a bridge: the scripts write their commands
+into `/fdm/jsbsim/**` **in our tree**, and the child process has its own — today
+only cockpit clicks cross (`Command::Set`). See §5.
 
 Two ways forward, and they are exclusive until §3 is done:
 
@@ -129,5 +216,45 @@ Two ways forward, and they are exclusive until §3 is done:
    that does not exist (`Cannot open file Aircraft/G91-R1B_HD/Nasal/fgcamera/…`,
    FG exits ~3 s later).
 2. **Finish §3** (the four Nasal gaps and the livery/canvas hang): the aircraft's
-   scripts then create the properties the FDM waits for, and `--jsbsim` can run
-   the model on its own.
+   scripts then *run*, and the FDM already runs — what is left is §5.
+
+## 5. Script writes must reach the FDM (`--jsbsim` mode)
+
+Measured 2026-11-20: the G91's start-up sequence is *its own Nasal* writing
+`/fdm/jsbsim/propulsion/engine[0]/set-running`, the switch nodes and the
+pilot-assistant values. The bridge that forwards them already existed in
+`fgviewer/src/window.rs`; what was missing was an FDM that started at all (§4).
+
+**Done 2026-11-20** — the bridge is now a first-class command of the port:
+
+- `fg_sim::live::Command::Script(Vec<(String, f64)>)`: one batch per frame, so a
+  start-up sequence is one log line in the app and none in the link (before, each
+  value was a `Set` and printed `FDM set … (cockpit click)`);
+- the app drops strings and the values the FDM itself publishes (`scene.fdm_outputs`),
+  so nothing is echoed back;
+- the link forwards them without click bookkeeping (no sample-and-hold, no
+  optimistic value: the FDM publishes the outcome).
+
+Verified in a windowed run (the only mode where the scripts run):
+
+```
+FDM: 4 CSV stream(s), fastest 256 Hz: 2 props on 5513, 16 on 5517, 236 on 5518, 108 on 5522
+Nasal → FDM: 3 comandi (systems/autopilot/gui/phi-heading…)
+```
+
+`grep -c 'cockpit click'` = 0, `grep -ci 'unknown property'` = 0: the paths are
+real model properties and the log is clean. The rate split cached by the previous
+run is in use (4 streams, from the 362 measured properties).
+
+**Still open** — the *sequence* itself. Flipping the switches is the pilot's job
+in FG too, so a headless gate needs the sequence driven: either a scripted
+`--pick-at` loop on the battery/generator/starter, or the launcher's panel
+(`--api-port` + `POST /api/exec`). Acceptance, once driven:
+
+```
+--jsbsim --window (or the launcher) -> battery, generator, starter, throttle
+vcas > 30 kt within 20 s, and each switch's `…-position` follows the click
+```
+
+Note that `--fdm-seconds` cannot be that gate: the probe runs the physics only,
+no Nasal, so on the G91 it will always read `vcas = 0`.

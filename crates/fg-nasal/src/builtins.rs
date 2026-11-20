@@ -11,7 +11,6 @@
 //! In più `print` (in nasal-bin è aggiunto dal programma, in FG da
 //! `NasalSys`): scrive sull'uscita dell'interprete.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::interp::{Error, Interp, Result, equal};
@@ -84,6 +83,14 @@ fn arg(args: &[Value], i: usize) -> Value {
 }
 
 /// `ARGERR()` di lib.c.
+/// L'A/B dell'include è **provvisorio**: si legge una volta sola
+/// (`FG_NASAL_INCLUDE_NS=caller`), si confrontano gli elenchi di errori, e poi
+/// si tiene una sola strada (vedi `docs/backlog.md` §3 punto 0).
+pub fn include_in_caller_ns() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("FG_NASAL_INCLUDE_NS").is_ok_and(|v| v == "caller"))
+}
+
 pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<Value> {
     let _ = me;
     match name {
@@ -120,7 +127,12 @@ pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<V
             let Value::Hash(h) = arg(args, 0) else {
                 return argerr(it, name);
             };
-            let keys: Vec<Value> = h.borrow().keys().map(|k| k.to_value()).collect();
+            let keys: Vec<Value> = h
+                .borrow()
+                .keys()
+                .into_iter()
+                .map(|k| k.to_value())
+                .collect();
             Ok(Value::vec(keys))
         }
         "append" => {
@@ -389,24 +401,67 @@ pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<V
                 .and_then(|v| v.to_num_value())
                 .unwrap_or(1.0)
                 .max(0.0) as usize;
-            let frames = it.frames();
-            if level == 0 || frames.len() < level {
+            let frames = it.call_frames();
+            if level == 0 {
                 return Ok(Value::Nil);
             }
-            let (src, line) = &frames[frames.len() - level];
+            if frames.len() < level {
+                // In FG c'è sempre un frame: sotto il primo c'è il contesto
+                // globale, e `io.include` chiamato da uno script di primo livello
+                // (`std.nas`) usa `caller()[0]` per il namespace. Restituire
+                // `nil` faceva fallire `bind(code, ns, fn)` con "bad/missing
+                // argument" (misurato 2026-11-20).
+                let globals = it.globals.clone();
+                return Ok(Value::vec(vec![
+                    Value::hash(crate::value::Hash::over_frame(&globals)),
+                    Value::Nil,
+                    Value::Str(it.source_name()),
+                    Value::Num(f64::from(it.source_line())),
+                ]));
+            }
+            let frame = &frames[frames.len() - level];
+            // `lib.c`: [namespace del chiamante (un **hash**), funzione,
+            // sorgente, riga]. Il namespace è una vista sul frame (ADR 0006):
+            // `io.include` ci fa `contains(caller()[0], module)`.
             Ok(Value::vec(vec![
-                Value::Nil,
-                Value::Nil,
-                Value::Str(src.clone()),
-                Value::Num(*line as f64),
+                Value::hash(crate::value::Hash::over_frame(&frame.env)),
+                frame.func.clone(),
+                Value::Str(frame.src.clone()),
+                Value::Num(frame.line as f64),
             ]))
         }
         "compile" => {
-            // `compile(src)` → funzione: il sorgente viene parsato in una
-            // chiusura con il namespace globale (come naParseCode + bind).
-            let Some(Value::Str(src)) = args.first().and_then(|v| v.to_str_value()) else {
-                return Ok(Value::Nil);
+            // `compile(src [, file])` → funzione (`naParseCode` + bind).
+            //
+            // Il sorgente può arrivare come **buffer**: in FG `bits.buf(n)` è una
+            // stringa mutabile (`naStr_buf`) e `io.nas` passa `readfile()`
+            // direttamente a `compile`; da noi le stringhe sono immutabili, così
+            // `read` riempie un vettore di byte (`bits.buf`) e qui lo si accetta.
+            let src = match args.first() {
+                Some(Value::Str(s)) => s.to_string(),
+                Some(Value::Vec(v)) => v
+                    .borrow()
+                    .iter()
+                    .map(|x| x.to_num_value().unwrap_or(0.0) as u8 as char)
+                    .collect::<String>(),
+                _ => return Ok(Value::Nil),
             };
+            if src.is_empty() {
+                // Un buffer vuoto è un sorgente vuoto, non un errore.
+                let def = crate::ast::FuncDef {
+                    src: std::rc::Rc::from("<buffer>"),
+                    params: Vec::new(),
+                    defaults: Vec::new(),
+                    rest: None,
+                    locals: std::rc::Rc::new(Vec::new()),
+                    body: Vec::new(),
+                    line: 0,
+                };
+                return Ok(Value::Func(std::rc::Rc::new(crate::value::Func {
+                    def: std::rc::Rc::new(def),
+                    env: it.globals.clone(),
+                })));
+            }
             let stmts = match crate::parser::parse(&src) {
                 Ok(s) => s,
                 Err(e) => {
@@ -418,6 +473,7 @@ pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<V
                 params: Vec::new(),
                 defaults: Vec::new(),
                 rest: None,
+                locals: std::rc::Rc::new(Vec::new()),
                 body: stmts,
                 line: 0,
             };
@@ -427,34 +483,81 @@ pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<V
             })))
         }
         "call" => {
+            // `call(f, vettore_argomenti, me, namespace)` — `simgear/nasal/lib.c`
+            // `f_call`: il **secondo** argomento è il vettore degli argomenti
+            // (non uno di essi), il terzo è `me` (hash o ghost) e il quarto un
+            // namespace in più. `props.nas` fa
+            // `call(props.globals.getNode, arg, props.globals)`: con la
+            // convenzione sbagliata `me` arrivava `nil` e il `props.Node` di
+            // fgdata moriva su `me._g` (misurato 2026-11-20).
             let f = arg(args, 0);
-            let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
-            it.call(&f, Value::Nil, rest)
+            let callargs: Vec<Value> = match arg(args, 1) {
+                Value::Vec(v) => v.borrow().clone(),
+                Value::Nil => Vec::new(),
+                _ => return argerr(it, name),
+            };
+            let callme = match arg(args, 2) {
+                v @ (Value::Hash(_) | Value::Ghost(_)) => v.clone(),
+                _ => Value::Nil,
+            };
+            let ns = match arg(args, 3) {
+                v @ Value::Hash(_) => Some(v.clone()),
+                _ => None,
+            };
+            it.call_with_ns(&f, callme, callargs, ns)
         }
         "closure" => {
             // `closure(f)` in Nasal restituisce la funzione stessa
             Ok(arg(args, 0))
         }
         "bind" => {
+            // A/B (provvisorio, `docs/backlog.md` §3 punto 0): `FG_NASAL_INCLUDE_NS=caller`
+            // fa girare il file incluso nel namespace di chi include
+            // (`func->namespace = hash`, `code.c::naCall`).
+            if include_in_caller_ns()
+                && let Some(Value::Hash(h)) = args.get(1)
+                && let Some(env) = h.borrow().frame_env()
+                && let Some(Value::Func(f)) = args.first()
+            {
+                return Ok(Value::Func(std::rc::Rc::new(crate::value::Func {
+                    def: f.def.clone(),
+                    env,
+                })));
+            }
+            // Diagnosi: `io.nas` fa `bind(code, ns, fn)`; quando uno dei tre non
+            // è del tipo giusto, `ARGERR` da solo non dice quale (e questo
+            // chiamante non si può vedere dallo stack).
+            if args.len() < 2
+                || !matches!(args[0], Value::Func(_))
+                || !matches!(args[1], Value::Hash(_))
+            {
+                return it.err(format!(
+                    "bad/missing argument to bind(): code={}, ns={}",
+                    args.first().map(|v| v.type_name()).unwrap_or("none"),
+                    args.get(1).map(|v| v.type_name()).unwrap_or("none"),
+                ));
+            }
             // `bind(f, hash)`: stessa funzione con un namespace in più.
+            //
+            // NOTA (2026-11-20): la versione "la funzione gira **dentro** la
+            // vista del frame" (che sarebbe `func->namespace = hash`) è stata
+            // provata e **riavvolta**: `io.include` finiva per far atterrare i
+            // `var` del file incluso nel namespace di chi include (`std`)
+            // invece che nel suo (`string`), e `string.normpath` spariva. La
+            // semantica esatta di `io.include` (chi possiede i `var` del file
+            // incluso) è da chiarire con una prova dedicata — vedi
+            // `docs/backlog.md` §3.
             let (Value::Func(f), Value::Hash(h)) = (arg(args, 0), arg(args, 1)) else {
                 return argerr(it, name);
             };
-            let mut vars = std::collections::HashMap::new();
+            let env = Frame::func_frame(&f.env.clone(), f.def.locals.clone(), f.def.locals.len());
             for (k, v) in h.borrow().iter() {
-                match k {
-                    Key::Str(s) => {
-                        vars.insert(s.clone(), v.clone());
-                    }
-                    Key::Num(bits) => {
-                        vars.insert(Str::from(num::fromnum(f64::from_bits(*bits))), v.clone());
-                    }
-                }
+                let name: Str = match k {
+                    Key::Str(s) => s.clone(),
+                    Key::Num(bits) => Str::from(num::fromnum(f64::from_bits(bits))),
+                };
+                env.vars.insert(name, v.clone());
             }
-            let env = Rc::new(Frame {
-                vars: RefCell::new(vars),
-                parent: Some(f.env.clone()),
-            });
             Ok(Value::Func(Rc::new(crate::value::Func {
                 def: f.def.clone(),
                 env,

@@ -59,6 +59,9 @@ pub enum LValue {
     Symbol(Str),
     /// `var x = …` (definisce nel namespace locale)
     Local(Str),
+    /// `x = …` dove `x` è un **locale noto al parse**: accesso diretto allo
+    /// slot del frame, senza confronto di nomi (l'`OP_SETLOCAL` del C).
+    Slot(u16),
     /// `a.b = …`
     Member(Box<Expr>, Str),
     /// `a[i] = …`
@@ -83,9 +86,20 @@ pub enum Expr {
     Num(f64),
     Str(Str),
     Vec(Vec<Expr>),
+    /// Un'istruzione in posizione di espressione. In Nasal i cicli **sono**
+    /// espressioni e valgono nil (`codegen.c`: "Leave something on the stack"):
+    /// `var x = foreach (…) …;` è legale, e `weather_scenario.nas` lo usa.
+    Stmt(Box<Stmt>),
+    /// Più espressioni in fila, vale l'ultima. Serve a `var x -= 1`, che in
+    /// Nasal è "dichiara x" seguito da `x -= 1` (il C lo accetta e fallisce a
+    /// runtime con "undefined symbol": è quello che facciamo anche noi).
+    Seq(Vec<Expr>),
     /// `{ chiave: valore, "stringa": valore }`
     Hash(Vec<(Str, Expr)>),
     Var(Str),
+    /// Variabile **locale** del frame corrente, risolta al parse: indice nello
+    /// slot array della chiamata.
+    Local(u16),
     /// `me` (oggetto della chiamata di metodo)
     Me,
     /// `arg` (vettore degli argomenti della chiamata)
@@ -130,31 +144,45 @@ pub struct FuncDef {
     pub defaults: Vec<Option<Expr>>,
     /// Parametro variadico finale (`...rest`).
     pub rest: Option<Str>,
+    /// Nomi dei locali **in ordine di slot**: parametri prima, poi i `var` in
+    /// ordine di dichiarazione. Un nome è risolvibile staticamente solo dopo il
+    /// suo `var` (verificato con l'oracolo: `print(x); var x = 1;` dà
+    /// "undefined symbol: x"), e solo dentro la funzione che lo dichiara: le
+    /// chiusure interne usano il percorso dinamico e trovano il locale del
+    /// frame esterno tramite questa tabella.
+    pub locals: std::rc::Rc<Vec<Str>>,
     pub body: Vec<Stmt>,
     pub line: u32,
 }
 
+/// Un'istruzione.
+///
+/// Le espressioni "grandi" sono **in scatola**: `Stmt` si era gonfiata a 168
+/// byte (due `Expr` inline da 56 + il resto) e un blocco è un `Vec<Stmt>`, cioè
+/// 168 byte per istruzione attraversati a ogni `exec`. Con le scatole sta in 56
+/// e la camminata resta in cache (misura: `scripts/nasal-bench.sh`).
 #[derive(Clone, Debug)]
 pub enum Stmt {
-    Expr(Expr, u32),
+    Expr(Box<Expr>, u32),
     /// `var a = 1, b;`
-    Var(Vec<(Str, Option<Expr>)>, u32),
+    Var(Vec<(Str, Option<Box<Expr>>)>, u32),
     /// `if (…) … elsif (…) … else …`
-    If(Vec<(Expr, Vec<Stmt>)>, Option<Vec<Stmt>>, u32),
-    While(Expr, Vec<Stmt>, u32),
-    /// `for (init; cond; incr) body`
+    If(Vec<(Box<Expr>, Vec<Stmt>)>, Option<Vec<Stmt>>, u32),
+    While(Box<Expr>, Vec<Stmt>, Option<Str>, u32),
+    /// `for (init; cond; incr) body`, con l'etichetta opzionale del ciclo
     For(
         Option<Box<Stmt>>,
-        Option<Expr>,
-        Option<Expr>,
+        Option<Box<Expr>>,
+        Option<Box<Expr>>,
         Vec<Stmt>,
+        Option<Str>,
         u32,
     ),
     /// `foreach (elem; iterabile) body`
-    Foreach(LValue, Expr, Vec<Stmt>, Option<Str>, u32),
+    Foreach(LValue, Box<Expr>, Vec<Stmt>, Option<Str>, u32),
     /// `forindex (i; iterabile) body`
-    ForIndex(LValue, Expr, Vec<Stmt>, Option<Str>, u32),
-    Return(Option<Expr>, u32),
+    ForIndex(LValue, Box<Expr>, Vec<Stmt>, Option<Str>, u32),
+    Return(Option<Box<Expr>>, u32),
     Break(Option<Str>, u32),
     Continue(Option<Str>, u32),
     Block(Vec<Stmt>),
@@ -166,8 +194,8 @@ impl Stmt {
             Stmt::Expr(_, l)
             | Stmt::Var(_, l)
             | Stmt::If(_, _, l)
-            | Stmt::While(_, _, l)
-            | Stmt::For(_, _, _, _, l)
+            | Stmt::While(_, _, _, l)
+            | Stmt::For(_, _, _, _, _, l)
             | Stmt::Foreach(_, _, _, _, l)
             | Stmt::ForIndex(_, _, _, _, l)
             | Stmt::Return(_, l)

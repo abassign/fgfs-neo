@@ -3,6 +3,11 @@
 # nasal-parse.sh — misura la copertura del parser Nasal sui sorgenti veri.
 #
 #   ./scripts/nasal-parse.sh                       # aerei + fgdata/Nasal
+#
+# Esce 0 se i file accettati sono almeno MIN (default 510): il 511esimo,
+# `canvas/gui/widgets/Frame.nas` (`func(;)`), è rifiutato **anche** dal Nasal C
+# di questa FlightGear, quindi non è un gap nostro. Abbassare MIN è una
+# regressione; alzarlo quando si chiude un altro file.
 #   ./scripts/nasal-parse.sh ~/fgfs-airplane       # solo una cartella
 #
 # Riporta quanti `.nas` il parser Rust accetta e, per i rifiutati, il primo
@@ -39,7 +44,11 @@ done
 
 total=$((ok + bad))
 printf 'nasal-parse: %d/%d file parsati (%d rifiutati)\n' "$ok" "$total" "$bad"
+MIN=${MIN:-510}
+if ((ok < MIN)); then
+  echo "nasal-parse: attesi almeno $MIN file parsati, ottenuti $ok" >&2
+  exit 1
+fi
 if [[ $bad -gt 0 ]]; then
   printf '%s\n' "${errors[@]}" | head -20
 fi
-[[ $bad == 0 ]]

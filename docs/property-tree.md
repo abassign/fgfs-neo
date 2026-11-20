@@ -57,6 +57,63 @@ Sono poche e vanno rispettate alla lettera:
 sul G91 (C74: figli ripetuti sovrascritti; C77: `<sim>` di due file finiva in
 `/sim[1]`, quindi metà degli entry non era nell'albero giusto).
 
+## 2.b Ordine di inizializzazione (misurato 2026-11-20)
+
+FlightGear crea il **FDM prima** di eseguire gli script dell'aereo. Non è un
+dettaglio: `src/Main/fg_init.cxx`, `fgPostInitSubsystems()`:
+
+```cpp
+// Initialize the Nasal interpreter.
+// Do this last, so that the loaded scripts see initialized state
+mgr->add<FGNasalSys>();
+```
+
+Il modello JSBSim, caricandosi, **crea i propri nodi** nell'albero (`/fdm/jsbsim/**`
+e, via alias, `/systems/…`, `/fcs/…`): circa 1 800 sul G91. Gli script li leggono
+con `getprop`, e se il nodo non c'è `getprop` restituisce `nil` — che in Nasal non
+è 0: `nil * 10` è un errore, e l'errore uccide la callback.
+
+Ordine corretto (quello di FG):
+
+1. leggere i file di proprietà dell'aereo (`-set.xml` + `include=`);
+2. **caricare l'FDM** (o almeno creare le proprietà che dichiara);
+3. eseguire `<nasal>` (core di fgdata, poi gli script dell'aereo);
+4. solo dopo, lo stato esterno (mirror di FG, `--prop`) e il loop.
+
+Sbagliarlo costa: prima di questa correzione il G91 aveva 954 proprietà al
+momento degli script e 8 callback fallite (`phi.nas`, `accelerometer.nas`,
+`ambient_data.nas`, `StandIlluminator.nas`, `tacan_nav_arn_21.nas`,
+`Nasal/string.nas`); dopo, 2 779 proprietà e **1** callback fallita.
+
+### La trappola: `getNode(path, 0)` **non** è un nodo nullo
+
+La teoria "FG restituisce un handle il cui valore è `nil`" è **sbagliata** per
+questa FlightGear. `src/Scripting/nasal-props.cxx`:
+
+```cpp
+naRef propNodeGhostCreate(naContext c, SGPropertyNode* ghost)
+{
+  if(!ghost) return naNil();          // <- nodo assente = nil
+  ...
+}
+```
+
+Quindi `getNode("manca", 0)`, `getChild("manca")` e `getParent()` della radice
+danno **`nil`**. Implementare l'handle "nullo" (`getValue()` → nil) fa girare
+all'infinito i cicli che terminano su `!= nil`: il G91 ha esattamente uno di
+questi in `set_livery.nas` (`while (search == 1)` fino a `getNode("symbol_NN")`,
+che diventa `nil`). Il test `a_missing_node_is_nil_not_a_handle` in
+`crates/fg-assets/src/nasal_host.rs` fissa la semantica giusta.
+
+### Il bug gemello: due `setlistener`
+
+`crates/fg-assets/src/nasal_host.rs` aveva **due** implementazioni: `_setlistener`
+(che creava il nodo per la chiamata `initial`) e `setlistener` (che non lo
+creava, e passava `nil`). Con la seconda, `Nasal/string.nas:498`
+(`setlistener("/sim/startup/terminal-ansi-colors", func(n) n.getBoolValue(), 1, 0)`)
+moriva su ogni aereo. Ora entrambe creano: una sola semantica, e il test
+`an_initial_listener_gets_a_real_node` la copre.
+
 ## 3. Cosa finisce nell'albero: aereo vs motore
 
 Misurato con `scripts/props-diff.sh` (G91 a LOWI, `/json/?d=12` di FG contro il

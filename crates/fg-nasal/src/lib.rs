@@ -39,7 +39,7 @@ pub fn run_source(src: &str, name: &str, args: Vec<Value>) -> Result<(Value, Str
     let mut it = Interp::new();
     match it.run_source(src, name, args) {
         Ok(v) => Ok((v, it.out)),
-        Err(EvalErr::Error(e)) => Err(e),
+        Err(EvalErr::Error(e)) => Err(*e),
         Err(EvalErr::Return(_)) => Ok((Value::Nil, it.out)),
     }
 }

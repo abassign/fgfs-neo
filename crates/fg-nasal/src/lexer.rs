@@ -12,6 +12,8 @@
 
 use std::rc::Rc;
 
+use crate::value::Str;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
     // letterali e nomi
@@ -166,6 +168,12 @@ fn hexval(c: u8) -> Option<u32> {
 
 /// Tokenizza il sorgente. Gli a capo contano solo per i numeri di riga.
 pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
+    // **Interner di identificatori.** Ogni nome distinto diventa un solo
+    // `Rc<str>`, condiviso da tutte le sue occorrenze: il lookup nello scope
+    // può così partire da `Rc::ptr_eq` invece di confrontare/hashare i byte
+    // (vedi `value::Frame::get`). Costa una hash map per *sorgente*, cioè una
+    // volta al parse, e niente nel ciclo caldo.
+    let mut interned: std::collections::HashMap<&str, Str> = std::collections::HashMap::new();
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -188,6 +196,29 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
             b'\'' | b'"' | b'`' => {
                 let start_line = line;
                 let (tok, next) = lex_string(b, i, c, start_line)?;
+                let mut tok = tok;
+                let mut next = next;
+                // **Letterali adiacenti**: `"ab" "cd"` è una sola stringa, e
+                // una stringa tripla (`"""…"""`) è `""` + `"…"` + `""` — il C
+                // non ha un caso speciale per nessuno dei due: il parser
+                // concatena. Qui si fa nel lexer, con lo stesso risultato.
+                // Misurato con l'oracolo: `"a" 1` resta un errore, quindi si
+                // assorbe solo una **stringa**.
+                loop {
+                    let save = skip_blanks_and_comments(b, next);
+                    if save >= b.len() || !matches!(b[save], b'\'' | b'"' | b'`') {
+                        break;
+                    }
+                    let q = b[save];
+                    let (more, after) = lex_string(b, save, q, line)?;
+                    let Tok::Str(extra) = more else { break };
+                    let joined = match &tok {
+                        Tok::Str(acc) => format!("{acc}{extra}"),
+                        _ => break,
+                    };
+                    tok = Tok::Str(Rc::from(joined.as_str()));
+                    next = after;
+                }
                 out.push(Token {
                     tok,
                     line: start_line,
@@ -215,10 +246,20 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                         tok: tok.clone(),
                         line,
                     }),
-                    None => out.push(Token {
-                        tok: Tok::Sym(Rc::from(word)),
-                        line,
-                    }),
+                    None => {
+                        let sym = match interned.get(word) {
+                            Some(s) => s.clone(),
+                            None => {
+                                let s: Str = Rc::from(word);
+                                interned.insert(word, s.clone());
+                                s
+                            }
+                        };
+                        out.push(Token {
+                            tok: Tok::Sym(sym),
+                            line,
+                        })
+                    }
                 }
             }
             _ => {
@@ -306,6 +347,23 @@ fn lex_number(b: &[u8], start: usize) -> Result<(Tok, usize), LexError> {
     }
     let text = std::str::from_utf8(&b[start..i]).unwrap_or("0");
     Ok((Tok::Num(text.parse::<f64>().unwrap_or(0.0)), i))
+}
+
+/// Salta spazi e commenti (`#` fino a fine riga) e torna all'indice del primo
+/// carattere "vero": serve all'unione dei letterali stringa adiacenti.
+fn skip_blanks_and_comments(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i += 1,
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            _ => return i,
+        }
+    }
+    i
 }
 
 fn lex_string(b: &[u8], start: usize, quote: u8, line: u32) -> Result<(Tok, usize), LexError> {
@@ -443,10 +501,11 @@ mod tests {
                    'it''s' `x`"#
             ),
             vec![
-                Tok::Str(Rc::from("a\nb")),
-                // in apici singoli `''` chiude la stringa e ne apre un'altra
-                Tok::Str(Rc::from("it")),
-                Tok::Str(Rc::from("s")),
+                // Letterali adiacenti (anche su righe diverse, con commenti in
+                // mezzo) sono **una** stringa: `'it''s'` è `its` perché in apici
+                // singoli `''` è l'escape dell'apice, e il resto si concatena
+                // (verificato con l'oracolo C; corpus 11/12).
+                Tok::Str(Rc::from("a\nbits")),
                 Tok::Num('x' as u32 as f64),
                 Tok::Eof
             ]

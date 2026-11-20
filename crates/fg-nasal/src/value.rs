@@ -56,10 +56,39 @@ impl Key {
 /// In FG l'ordine di `keys()` è quello della tabella hash in C (dipendente
 /// dagli indirizzi), quindi non è un contratto: qui è deterministico per avere
 /// test riproducibili.
-#[derive(Default, Debug)]
+///
+/// Due supporti (ADR 0006):
+///
+/// * `Map` — un hash normale;
+/// * `Frame` — una **vista** sul namespace di una funzione, perché in FG
+///   `frame->locals` *è* un hash (`lib.c`, `f_caller`) e `fgdata/Nasal/io.nas`
+///   lo usa (`contains(caller()[0], module)`) per non ricaricare un modulo.
+///   La vista legge i **locali** (slot risolti al parse) e i `vars` del frame:
+///   è una proiezione dello storage, non una copia, quindi non possono
+///   divergere. Scrivere nella vista scrive nel frame, come in FG.
+#[derive(Debug)]
+enum HashStore {
+    Map {
+        order: Vec<Key>,
+        map: HashMap<Key, Value>,
+    },
+    Frame(Env),
+}
+
+#[derive(Debug)]
 pub struct Hash {
-    order: Vec<Key>,
-    map: HashMap<Key, Value>,
+    inner: HashStore,
+}
+
+impl Default for Hash {
+    fn default() -> Self {
+        Hash {
+            inner: HashStore::Map {
+                order: Vec::new(),
+                map: HashMap::new(),
+            },
+        }
+    }
 }
 
 impl Hash {
@@ -67,48 +96,106 @@ impl Hash {
         Self::default()
     }
 
+    /// Vista hash sul namespace di un frame (ADR 0006).
+    pub fn over_frame(env: &Env) -> Self {
+        Hash {
+            inner: HashStore::Frame(env.clone()),
+        }
+    }
+
+    /// Il frame dietro una vista: serve a `bind`/`call` con namespace, cioè a
+    /// `func->namespace = hash` e `naCall(…, callns)` di `lib.c`. `None` per un
+    /// hash normale.
+    pub fn frame_env(&self) -> Option<Env> {
+        match &self.inner {
+            HashStore::Frame(env) => Some(env.clone()),
+            HashStore::Map { .. } => None,
+        }
+    }
+
+    pub fn is_frame_view(&self) -> bool {
+        matches!(self.inner, HashStore::Frame(_))
+    }
+
     pub fn len(&self) -> usize {
-        self.map.len()
+        match &self.inner {
+            HashStore::Map { map, .. } => map.len(),
+            HashStore::Frame(env) => env.names().len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len() == 0
     }
 
-    pub fn get(&self, k: &Key) -> Option<&Value> {
-        self.map.get(k)
+    pub fn get(&self, k: &Key) -> Option<Value> {
+        match &self.inner {
+            HashStore::Map { map, .. } => map.get(k).cloned(),
+            HashStore::Frame(env) => match k {
+                Key::Str(name) => env.lookup_local(name),
+                // un namespace di funzione non ha chiavi numeriche
+                Key::Num(_) => None,
+            },
+        }
     }
 
     pub fn set(&mut self, k: Key, v: Value) {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.map.entry(k.clone()) {
-            self.order.push(k);
-            e.insert(v);
-        } else {
-            self.map.insert(k, v);
+        match &mut self.inner {
+            HashStore::Map { order, map } => {
+                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(k.clone()) {
+                    order.push(k);
+                    e.insert(v);
+                } else {
+                    map.insert(k, v);
+                }
+            }
+            HashStore::Frame(env) => {
+                if let Key::Str(name) = k {
+                    env.assign_local(name, v);
+                }
+            }
         }
     }
 
     pub fn remove(&mut self, k: &Key) -> bool {
-        if self.map.remove(k).is_some() {
-            self.order.retain(|x| x != k);
-            true
-        } else {
-            false
+        match &mut self.inner {
+            HashStore::Map { order, map } => {
+                if map.remove(k).is_some() {
+                    order.retain(|x| x != k);
+                    true
+                } else {
+                    false
+                }
+            }
+            HashStore::Frame(env) => match k {
+                Key::Str(name) => env.remove_local(name),
+                Key::Num(_) => false,
+            },
         }
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &Key> {
-        self.order.iter()
+    /// Coppie in ordine di inserimento. **Per valore**: una vista su un frame
+    /// non può prestare riferimenti dentro i `RefCell` (ADR 0006).
+    pub fn pairs(&self) -> Vec<(Key, Value)> {
+        match &self.inner {
+            HashStore::Map { order, map } => order
+                .iter()
+                .filter_map(|k| map.get(k).map(|v| (k.clone(), v.clone())))
+                .collect(),
+            HashStore::Frame(env) => env.names(),
+        }
     }
 
-    pub fn values(&self) -> impl Iterator<Item = &Value> {
-        self.order.iter().filter_map(|k| self.map.get(k))
+    pub fn keys(&self) -> Vec<Key> {
+        self.pairs().into_iter().map(|(k, _)| k).collect()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Key, &Value)> {
-        self.order
-            .iter()
-            .filter_map(move |k| self.map.get(k).map(|v| (k, v)))
+    pub fn values(&self) -> Vec<Value> {
+        self.pairs().into_iter().map(|(_, v)| v).collect()
+    }
+
+    pub fn iter(&self) -> Vec<(Key, Value)> {
+        self.pairs()
     }
 }
 
@@ -119,64 +206,357 @@ pub struct Func {
     pub env: Env,
 }
 
+/// Variabili di un namespace: **vettore finché è piccolo, mappa quando cresce**.
+///
+/// Misurato (2026-11-20, `scripts/nasal-bench.sh` e le sonde in `test/nasal-bench/`):
+///
+/// * un frame di **chiamata** ha due-cinque nomi (parametri + `var`): un vettore
+///   con scansione lineare costa meno di hashare il nome e non alloca;
+/// * un frame di **chunk** può averne migliaia (`Nasal/*.nas` definisce le
+///   costanti di FG, un aereo le sue): con la scansione lineare un ciclo su un
+///   globale costava **668 ms** dove il C ne mette 49 (13,6×);
+/// * ma con **tre** nomi la mappa è più lenta del vettore (168 vs 119 ms per un
+///   milione di iterazioni).
+///
+/// Quindi: si parte dal vettore e si promuove a mappa oltre [`PROMOTE_AT`] nomi.
+/// Il confronto dei nomi parte da `Rc::ptr_eq`, perché il lexer interna gli
+/// identificatori di un sorgente (una sola allocazione per nome distinto).
+const PROMOTE_AT: usize = 64;
+
+#[derive(Debug)]
+enum Inner {
+    Inline(Vec<(Str, Value)>),
+    Map(HashMap<Str, Value>),
+}
+
+#[derive(Debug)]
+pub struct Vars {
+    inner: RefCell<Inner>,
+}
+
+impl Vars {
+    pub fn inline() -> Self {
+        Vars {
+            inner: RefCell::new(Inner::Inline(Vec::new())),
+        }
+    }
+
+    pub fn map() -> Self {
+        Vars {
+            inner: RefCell::new(Inner::Map(HashMap::new())),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Value> {
+        match &*self.inner.borrow() {
+            Inner::Inline(v) => v.iter().find(|(k, _)| &**k == name).map(|(_, x)| x.clone()),
+            Inner::Map(m) => m.get(name).cloned(),
+        }
+    }
+
+    pub fn has(&self, name: &Str) -> bool {
+        match &*self.inner.borrow() {
+            Inner::Inline(v) => v.iter().any(|(k, _)| same(k, name)),
+            Inner::Map(m) => m.contains_key(name),
+        }
+    }
+
+    /// Aggiorna il primo che possiede il nome; `false` se non c'è.
+    pub fn update(&self, name: &Str, value: Value) -> bool {
+        match &mut *self.inner.borrow_mut() {
+            Inner::Inline(v) => match v.iter_mut().find(|(k, _)| same(k, name)) {
+                Some(slot) => {
+                    slot.1 = value;
+                    true
+                }
+                None => false,
+            },
+            Inner::Map(m) => match m.get_mut(name) {
+                Some(slot) => {
+                    *slot = value;
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Inserisce o sostituisce **in questo** namespace, promuovendo se cresce.
+    pub fn insert(&self, name: Str, value: Value) {
+        let mut inner = self.inner.borrow_mut();
+        let promote = match &*inner {
+            Inner::Inline(v) => v.len() >= PROMOTE_AT && !v.iter().any(|(k, _)| same(k, &name)),
+            Inner::Map(_) => false,
+        };
+        if promote {
+            let Inner::Inline(v) = std::mem::replace(&mut *inner, Inner::Map(HashMap::new()))
+            else {
+                unreachable!()
+            };
+            let mut m: HashMap<Str, Value> = v.into_iter().collect();
+            m.insert(name, value);
+            *inner = Inner::Map(m);
+            return;
+        }
+        match &mut *inner {
+            Inner::Inline(v) => match v.iter_mut().find(|(k, _)| same(k, &name)) {
+                Some(slot) => slot.1 = value,
+                None => v.push((name, value)),
+            },
+            Inner::Map(m) => {
+                m.insert(name, value);
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match &*self.inner.borrow() {
+            Inner::Inline(v) => v.len(),
+            Inner::Map(m) => m.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Rimozione di un nome (la vista hash di un frame la espone).
+    pub fn remove(&self, name: &str) -> bool {
+        match &mut *self.inner.borrow_mut() {
+            Inner::Inline(v) => match v.iter().position(|(k, _)| &**k == name) {
+                Some(i) => {
+                    v.remove(i);
+                    true
+                }
+                None => false,
+            },
+            Inner::Map(m) => m.remove(&Str::from(name)).is_some(),
+        }
+    }
+
+    /// Iterazione (namespace degli argomenti con nome), in ordine di inserimento
+    /// per la forma `Inline`.
+    pub fn for_each(&self, mut f: impl FnMut(&Str, &Value)) {
+        match &*self.inner.borrow() {
+            Inner::Inline(v) => {
+                for (k, x) in v.iter() {
+                    f(k, x);
+                }
+            }
+            Inner::Map(m) => {
+                for (k, x) in m.iter() {
+                    f(k, x);
+                }
+            }
+        }
+    }
+}
+
 /// Namespace: variabili di una chiamata + catena delle chiusure.
 #[derive(Debug)]
 pub struct Frame {
-    pub vars: RefCell<HashMap<Str, Value>>,
+    pub vars: Vars,
+    /// **Slot dei locali** della funzione in corso: indici risolti al parse
+    /// (`Expr::Local`), quindi una lettura è un accesso a vettore senza
+    /// confronto di nomi — l'`OP_LOCAL` del C.
+    pub slots: RefCell<Vec<Value>>,
+    /// Nomi degli slot, in ordine: serve al percorso **dinamico** (una chiusura
+    /// che legge il locale della funzione esterna, o un `var` in un ciclo) per
+    /// trovare lo slot partendo dal nome.
+    pub locals: Rc<Vec<Str>>,
     pub parent: Option<Env>,
 }
 
 pub type Env = Rc<Frame>;
 
-impl Frame {
-    /// Namespace globale (radice della catena).
-    pub fn global() -> Env {
-        Rc::new(Frame {
-            vars: RefCell::new(HashMap::new()),
-            parent: None,
-        })
-    }
+/// Due nomi sono lo stesso simbolo? Prima il puntatore, poi i byte.
+#[inline]
+fn same(a: &Str, b: &Str) -> bool {
+    Rc::ptr_eq(a, b) || a == b
+}
 
-    /// Nuovo namespace locale figlio di `parent` (una chiamata).
-    pub fn child(parent: &Env) -> Env {
+impl Frame {
+    /// Frame di una **chiamata**: la tabella dei locali della funzione e gli
+    /// slot già dimensionati (`nil`).
+    pub fn func_frame(parent: &Env, locals: Rc<Vec<Str>>, slots: usize) -> Env {
         Rc::new(Frame {
-            vars: RefCell::new(HashMap::new()),
+            vars: Vars::inline(),
+            slots: RefCell::new(vec![Value::Nil; slots]),
+            locals,
             parent: Some(parent.clone()),
         })
     }
 
+    /// Slot di un locale del **frame corrente** (risolto al parse).
+    #[inline]
+    pub fn slot(&self, i: u16) -> Value {
+        self.slots
+            .borrow()
+            .get(i as usize)
+            .cloned()
+            .unwrap_or(Value::Nil)
+    }
+
+    #[inline]
+    pub fn set_slot(&self, i: u16, value: Value) {
+        let mut s = self.slots.borrow_mut();
+        if let Some(slot) = s.get_mut(i as usize) {
+            *slot = value;
+        } else {
+            s.resize(i as usize + 1, Value::Nil);
+            s[i as usize] = value;
+        }
+    }
+
+    /// Indice dello slot se il nome è un locale **di questo** frame.
+    #[inline]
+    fn local_slot(&self, name: &str) -> Option<u16> {
+        self.locals
+            .iter()
+            .position(|n| &**n == name)
+            .map(|i| i as u16)
+    }
+
+    /// Namespace globale (radice della catena).
+    pub fn global() -> Env {
+        Rc::new(Frame {
+            vars: Vars::inline(),
+            slots: RefCell::new(Vec::new()),
+            locals: Rc::new(Vec::new()),
+            parent: None,
+        })
+    }
+
+    /// Nuovo namespace locale figlio di `parent` (una **chiamata**). Pochi nomi
+    /// (parametri + `var`), quindi vettore con scansione lineare.
+    pub fn child(parent: &Env) -> Env {
+        Rc::new(Frame {
+            vars: Vars::inline(),
+            slots: RefCell::new(Vec::new()),
+            locals: Rc::new(Vec::new()),
+            parent: Some(parent.clone()),
+        })
+    }
+
+    /// Namespace di un **chunk** (uno script, un modulo): stesso vettore, con la
+    /// promozione a mappa se i `var` di primo livello si contano a centinaia.
+    pub fn chunk(parent: &Env) -> Env {
+        Rc::new(Frame {
+            vars: Vars::inline(),
+            slots: RefCell::new(Vec::new()),
+            locals: Rc::new(Vec::new()),
+            parent: Some(parent.clone()),
+        })
+    }
+
+    /// Valore di un nome **in questo frame** (locali/slot prima, poi `vars`).
+    /// È la lettura che usa la vista hash (ADR 0006).
+    pub fn lookup_local(&self, name: &str) -> Option<Value> {
+        if let Some(i) = self.local_slot(name) {
+            return Some(self.slot(i));
+        }
+        self.vars.get(name)
+    }
+
+    /// Scrittura nella vista hash: se il nome è un locale va nello slot.
+    pub fn assign_local(&self, name: Str, value: Value) {
+        self.set_local(name, value);
+    }
+
+    /// Rimozione di un nome da questo frame (la vista hash la espone).
+    pub fn remove_local(&self, name: &str) -> bool {
+        if let Some(i) = self.local_slot(name) {
+            self.set_slot(i, Value::Nil);
+            return true;
+        }
+        self.vars.remove(name)
+    }
+
+    /// Tutte le coppie nome→valore **di questo frame**, in ordine: prima i
+    /// locali (ordine di slot), poi i `vars`. È ciò che la vista hash espone:
+    /// in FG `frame->locals` contiene esattamente questo.
+    pub fn names(&self) -> Vec<(crate::value::Key, Value)> {
+        let mut out: Vec<(crate::value::Key, Value)> = {
+            let slots = self.slots.borrow();
+            self.locals
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    (
+                        crate::value::Key::Str(n.clone()),
+                        slots.get(i).cloned().unwrap_or(Value::Nil),
+                    )
+                })
+                .collect()
+        };
+        self.vars
+            .for_each(|k, v| out.push((crate::value::Key::Str(k.clone()), v.clone())));
+        out
+    }
+
     pub fn get(&self, name: &str) -> Option<Value> {
-        let mut cur = Some(self);
+        // Nel **frame corrente** i locali non si cercano per nome: quelli sono
+        // letti staticamente (`Expr::Local`, risolto dal parse). Un nome che
+        // arriva qui e non è nei `vars` (me/arg/argomenti con nome) è
+        // "undefined symbol" se il suo `var` viene dopo, come in FG.
+        if let Some(v) = self.vars.get(name) {
+            return Some(v);
+        }
+        // Risalendo la catena (una chiusura che legge i locali esterni) i
+        // locali del frame esterno si trovano per nome.
+        let mut cur = self.parent.as_deref();
         while let Some(f) = cur {
-            if let Some(v) = f.vars.borrow().get(name) {
-                return Some(v.clone());
+            if let Some(i) = f.local_slot(name) {
+                return Some(f.slot(i));
+            }
+            if let Some(v) = f.vars.get(name) {
+                return Some(v);
             }
             cur = f.parent.as_deref();
         }
         None
     }
 
+    /// Il simbolo è **già** in questo namespace (parametri obbligatori mancanti)?
+    #[inline]
+    pub fn has(&self, name: &Str) -> bool {
+        self.local_slot(name).is_some() || self.vars.has(name)
+    }
+
     /// Assegna come `setSymbol`: primo namespace che possiede il simbolo,
     /// altrimenti definizione in `self`.
     pub fn set(&self, name: Str, value: Value) {
-        let mut cur = Some(self);
+        // Simmetrico a `get`: il frame corrente aggiorna solo i `vars`; i
+        // locali si scrivono staticamente (`LValue::Slot`) o, risalendo, nel
+        // frame esterno che li possiede.
+        if self.vars.update(&name, value.clone()) {
+            return;
+        }
+        let mut cur = self.parent.as_deref();
         while let Some(f) = cur {
-            if let Some(slot) = f.vars.borrow_mut().get_mut(&name) {
-                *slot = value;
+            if let Some(i) = f.local_slot(&name) {
+                f.set_slot(i, value);
+                return;
+            }
+            if f.vars.update(&name, value.clone()) {
                 return;
             }
             cur = f.parent.as_deref();
         }
-        self.vars.borrow_mut().insert(name, value);
+        self.vars.insert(name, value);
     }
 
-    /// `OP_SETLOCAL`: definisce sempre in questo namespace (`var x = …`).
+    /// `OP_SETLOCAL`: definisce in **questo** namespace (`var x = …`). Se il
+    /// nome è un locale della funzione, va nel suo slot.
     pub fn set_local(&self, name: Str, value: Value) {
-        self.vars.borrow_mut().insert(name, value);
+        match self.local_slot(&name) {
+            Some(i) => self.set_slot(i, value),
+            None => self.vars.insert(name, value),
+        }
     }
 
     pub fn define(&self, name: &str, value: Value) {
-        self.vars.borrow_mut().insert(Rc::from(name), value);
+        self.set_local(Rc::from(name), value);
     }
 }
 

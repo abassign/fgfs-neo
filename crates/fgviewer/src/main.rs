@@ -528,7 +528,7 @@ fn main() -> anyhow::Result<()> {
                     //    modules, …): sono script veri, li esegue questo
                     //    interprete come farebbe FG.
                     if let (true, Some(fgdata)) = (args.nasal_core, &fgdata) {
-                        let (cran, cerrs, first) = rt.load_core(fgdata);
+                        let (cran, cerrs, first) = rt.load_core(fgdata, Some(&root));
                         for e in &first {
                             log::debug!("Nasal core errore: {}", e.replace('\n', " | "));
                         }

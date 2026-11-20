@@ -273,6 +273,7 @@ impl FgNasalHost {
                 let pairs: Vec<(String, Value)> = h
                     .borrow()
                     .iter()
+                    .into_iter()
                     .filter_map(|(k, v)| match k {
                         fg_nasal::value::Key::Str(s) => Some((s.to_string(), v.clone())),
                         fg_nasal::value::Key::Num(_) => None,
@@ -562,6 +563,7 @@ impl FgNasalHost {
                 let pairs: Vec<(String, Value)> = h
                     .borrow()
                     .iter()
+                    .into_iter()
                     .filter_map(|(k, val)| match k {
                         fg_nasal::value::Key::Str(s) => Some((s.to_string(), val.clone())),
                         fg_nasal::value::Key::Num(_) => None,

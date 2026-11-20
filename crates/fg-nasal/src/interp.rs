@@ -42,7 +42,11 @@ impl Error {
 /// Errore o interruzione di controllo (`return` usato come espressione).
 #[derive(Debug, Clone)]
 pub enum EvalErr {
-    Error(Error),
+    /// L'errore è **in scatola**: `EvalErr` inline era 72 byte (String +
+    /// `Rc<str>` + `Vec`), e questo tipo è il valore di ritorno di **ogni**
+    /// `eval`: 40 byte di traffico in meno per nodo. Costruire l'errore è
+    /// freddo, quindi l'allocazione non conta.
+    Error(Box<Error>),
     Return(Value),
 }
 
@@ -58,11 +62,24 @@ impl EvalErr {
 
 impl From<Error> for EvalErr {
     fn from(e: Error) -> Self {
-        EvalErr::Error(e)
+        EvalErr::Error(Box::new(e))
     }
 }
 
 pub type Result<T> = std::result::Result<T, EvalErr>;
+
+/// Una voce della pila delle chiamate.
+///
+/// `env` è il namespace del **chiamante**: `lib.c` (`f_caller`) restituisce
+/// proprio quello come hash, e `fgdata/Nasal/io.nas` lo usa per non ricaricare
+/// un modulo (`contains(caller()[0], module)`). `func` è la funzione chiamata,
+/// `src`/`line` il punto di chiamata (per gli errori).
+pub struct CallFrame {
+    pub env: Env,
+    pub func: Value,
+    pub src: Rc<str>,
+    pub line: u32,
+}
 
 /// Esito di un'istruzione. Il valore trasportato è quello dell'ultima
 /// espressione: in Nasal una funzione **restituisce l'ultimo valore**
@@ -141,7 +158,7 @@ pub struct Interp {
     pub include_errors: Vec<String>,
     /// Pila delle chiamate: `(sorgente, riga del punto di chiamata)`, usata da
     /// `caller()` come in `lib.c`.
-    frames: Vec<(Rc<str>, u32)>,
+    frames: Vec<CallFrame>,
 }
 
 /// Stato che i binding FG (proprietà, timer) possono usare.
@@ -210,7 +227,7 @@ impl Interp {
             Some(h) => h.tick(dt),
             None => Ok(0),
         };
-        queued.map_err(|msg| EvalErr::Error(self.make_err(msg)))?;
+        queued.map_err(|msg| EvalErr::Error(Box::new(self.make_err(msg))))?;
         let mut fired = 0;
         for _ in 0..16 {
             let cbs = match self.app.as_mut() {
@@ -228,8 +245,13 @@ impl Interp {
                         Value::Func(func) => format!("{}:{}", func.def.src, func.def.line),
                         other => other.type_name().to_string(),
                     };
+                    // Il testo è **completo** (`render()` include la catena
+                    // "called from: …"): l'host ne logga la prima riga come
+                    // avviso e le altre a `debug`. `fg-nasal` non dipende da
+                    // `log` (crate senza dipendenze): la decisione di come
+                    // mostrarlo non è sua.
                     let text = match e {
-                        EvalErr::Error(err) => format!("{origin}: {}", err.msg),
+                        EvalErr::Error(err) => format!("{origin}: {}", err.render()),
                         other => format!("{origin}: {other:?}"),
                     };
                     // **One broken listener must not cancel the others**: in FG
@@ -289,7 +311,7 @@ impl Interp {
     }
 
     pub fn err<T>(&self, msg: impl Into<String>) -> Result<T> {
-        Err(EvalErr::Error(self.make_err(msg)))
+        Err(EvalErr::Error(Box::new(self.make_err(msg))))
     }
 
     fn next_rand(&mut self) -> f64 {
@@ -305,7 +327,7 @@ impl Interp {
     /// Esegue un programma parsato in un namespace figlio del globale
     /// (come `naBindFunction(code, namespace)` + `naCall` in nasal-bin).
     pub fn run(&mut self, stmts: &[Stmt], args: Vec<Value>) -> Result<Value> {
-        let env = Frame::child(&self.globals.clone());
+        let env = Frame::chunk(&self.globals.clone());
         self.run_in_env(stmts, &env, args)
     }
 
@@ -326,12 +348,12 @@ impl Interp {
     pub fn run_global(&mut self, src: &str, name: &str) -> Result<Value> {
         self.src = Rc::from(name);
         let stmts = crate::parser::parse_named(src, name).map_err(|e| {
-            EvalErr::Error(Error {
+            EvalErr::Error(Box::new(Error {
                 msg: e.msg,
                 src: self.src.clone(),
                 line: e.line,
                 stack: Vec::new(),
-            })
+            }))
         })?;
         let env = self.globals.clone();
         self.run_in_env(&stmts, &env, Vec::new())
@@ -343,25 +365,67 @@ impl Interp {
     pub fn run_module(&mut self, src: &str, name: &str, module: &str) -> Result<Value> {
         self.src = Rc::from(name);
         let stmts = crate::parser::parse_named(src, name).map_err(|e| {
-            EvalErr::Error(Error {
+            EvalErr::Error(Box::new(Error {
                 msg: e.msg,
                 src: self.src.clone(),
                 line: e.line,
                 stack: Vec::new(),
-            })
+            }))
         })?;
-        let env = Frame::child(&self.globals.clone());
+        // **`globals.nas` non crea un modulo: è il namespace globale.**
+        // In FG `createModule()` esegue il file in `_globals[module]`, e per il
+        // modulo `globals` quella entry **è** `_globals` stessa (riferimento
+        // circolare): per questo `values`, `min`, `max`, `cmdarg`, … definiti in
+        // `globals.nas` sono simboli globali. Con un namespace separato non lo
+        // erano, e `fgdata` si fermava su `values` (`multiplayer.nas`) e su
+        // `stat` (`io.nas`): misurato 2026-11-20.
+        if module == "globals" {
+            let env = self.globals.clone();
+            env.define("arg", Value::vec(Vec::new()));
+            let value = self.run_in_env(&stmts, &env, Vec::new())?;
+            // `globals.globals = globals` (il ciclo che FG ha davvero).
+            if let Some(module_value @ Value::Hash(_)) = self.globals.get("globals") {
+                if let Value::Hash(g) = &module_value {
+                    g.borrow_mut().set(
+                        crate::value::Key::Str(Rc::from("globals")),
+                        module_value.clone(),
+                    );
+                }
+            }
+            return Ok(value);
+        }
+
+        let env = Frame::chunk(&self.globals.clone());
         env.define("arg", Value::vec(Vec::new()));
         let value = self.run_in_env(&stmts, &env, Vec::new())?;
 
         // namespace del modulo → hash
         let mut h = crate::value::Hash::new();
-        for (k, v) in env.vars.borrow().iter() {
+        env.vars.for_each(|k, v| {
             if &**k != "arg" {
                 h.set(crate::value::Key::Str(k.clone()), v.clone());
             }
-        }
+        });
         let module_value = Value::hash(h);
+        // **Il modulo esistente si arricchisce, non si sostituisce.**
+        // FG (`createModule`): se `_globals[moduleName]` c'è già — è il caso dei
+        // moduli scritti in C (`props`, `io`, `math`, `string`, `bits`, `canvas`)
+        // — il file Nasal viene eseguito **in quell'hash** e i suoi `var` si
+        // aggiungono. Sostituendolo, `math.nas` cancellava i membri del C e
+        // `math.round` spariva ("No such member: round", `phi.nas`).
+        let module_value = match self.globals.get(module) {
+            Some(Value::Hash(existing)) => {
+                if let Value::Hash(fresh) = &module_value {
+                    let pairs: Vec<(crate::value::Key, Value)> =
+                        fresh.borrow().iter().into_iter().collect();
+                    for (k, v) in pairs {
+                        existing.borrow_mut().set(k, v);
+                    }
+                }
+                Value::Hash(existing)
+            }
+            _ => module_value,
+        };
         self.globals.define(module, module_value.clone());
         // e dentro `globals`, che è l'hash dei moduli come in NasalSys
         if let Some(Value::Hash(g)) = self.globals.get("globals") {
@@ -377,12 +441,12 @@ impl Interp {
     pub fn run_source(&mut self, src: &str, name: &str, args: Vec<Value>) -> Result<Value> {
         self.src = Rc::from(name);
         let stmts = crate::parser::parse_named(src, name).map_err(|e| {
-            EvalErr::Error(Error {
+            EvalErr::Error(Box::new(Error {
                 msg: e.msg,
                 src: self.src.clone(),
                 line: e.line,
                 stack: Vec::new(),
-            })
+            }))
         })?;
         self.run(&stmts, args)
     }
@@ -431,7 +495,7 @@ impl Interp {
                     None => Ok(Flow::Normal(Value::Nil)),
                 }
             }
-            Stmt::While(cond, body, line) => {
+            Stmt::While(cond, body, label, line) => {
                 loop {
                     self.line = *line;
                     let v = self.eval(cond, env)?;
@@ -440,14 +504,26 @@ impl Interp {
                     }
                     match self.exec_block(body, env)? {
                         Flow::Break(None) => break,
-                        Flow::Break(label) => return Ok(Flow::Break(label)),
-                        Flow::Continue(Some(_)) => {}
-                        Flow::Continue(None) | Flow::Normal(_) => {}
+                        Flow::Break(other) => {
+                            if *label == other {
+                                break;
+                            }
+                            return Ok(Flow::Break(other));
+                        }
+                        Flow::Continue(other) => {
+                            // `continue` senza etichetta (o con la nostra) gira
+                            // di nuovo; quello di un ciclo esterno si propaga.
+                            if *label != other {
+                                return Ok(Flow::Continue(other));
+                            }
+                            continue;
+                        }
+                        Flow::Normal(_) => {}
                     }
                 }
                 Ok(Flow::Normal(Value::Nil))
             }
-            Stmt::For(init, cond, step, body, line) => {
+            Stmt::For(init, cond, step, body, label, line) => {
                 if let Some(init) = init {
                     self.exec(init, env)?;
                 }
@@ -461,9 +537,21 @@ impl Interp {
                     }
                     match self.exec_block(body, env)? {
                         Flow::Break(None) => break,
-                        Flow::Break(label) => return Ok(Flow::Break(label)),
-                        Flow::Continue(Some(_)) => {}
-                        Flow::Continue(None) | Flow::Normal(_) => {}
+                        Flow::Break(other) => {
+                            if *label == other {
+                                break;
+                            }
+                            return Ok(Flow::Break(other));
+                        }
+                        Flow::Continue(other) => {
+                            // Il `continue` di **questo** ciclo salta allo step
+                            // (`genLoop`: continue → update → test) e resta nel
+                            // ciclo; quello di un ciclo esterno si propaga.
+                            if *label != other {
+                                return Ok(Flow::Continue(other));
+                            }
+                        }
+                        Flow::Normal(_) => {}
                     }
                     if let Some(step) = step {
                         self.eval(step, env)?;
@@ -520,6 +608,7 @@ impl Interp {
     // Espressioni
     // ----------------------------------------------------------------------
 
+    #[inline]
     fn truthy(&self, v: &Value) -> Result<bool> {
         match v.truthy() {
             Some(b) => Ok(b),
@@ -528,6 +617,7 @@ impl Interp {
     }
 
     /// `numify`: numero, nil e stringhe convertibili.
+    #[inline]
     fn numify(&self, v: &Value) -> Result<f64> {
         match v {
             Value::Num(n) => Ok(*n),
@@ -555,6 +645,22 @@ impl Interp {
             Expr::False => Ok(Value::Num(0.0)),
             Expr::Num(n) => Ok(Value::Num(*n)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
+            // Locale risolto al parse: accesso diretto allo slot, senza
+            // confronto di nomi (l'`OP_LOCAL` del C).
+            Expr::Local(i) => Ok(env.slot(*i)),
+            Expr::Stmt(st) => match self.exec(st, env)? {
+                // Un ciclo in posizione di espressione vale nil; `return`
+                // dentro di esso esce dalla funzione (propagato da `?`).
+                Flow::Normal(_) => Ok(Value::Nil),
+                Flow::Break(_) | Flow::Continue(_) => self.err("break/continue fuori da un ciclo"),
+            },
+            Expr::Seq(items) => {
+                let mut last = Value::Nil;
+                for e in items {
+                    last = self.eval(e, env)?;
+                }
+                Ok(last)
+            }
             Expr::Vec(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
@@ -574,11 +680,13 @@ impl Interp {
                 Some(v) => Ok(v),
                 None => self.err(format!("undefined symbol: {name}")),
             },
-            Expr::Me => env
-                .get("me")
-                .ok_or_else(|| EvalErr::Error(self.make_err("me used outside of a method call"))),
+            Expr::Me => env.get("me").ok_or_else(|| {
+                EvalErr::Error(Box::new(self.make_err("me used outside of a method call")))
+            }),
             Expr::Arg => env.get("arg").ok_or_else(|| {
-                EvalErr::Error(self.make_err("arg used outside of a function call"))
+                EvalErr::Error(Box::new(
+                    self.make_err("arg used outside of a function call"),
+                ))
             }),
             Expr::Func(def) => Ok(Value::Func(Rc::new(Func {
                 def: def.clone(),
@@ -804,6 +912,7 @@ impl Interp {
 
     fn read_lvalue(&mut self, target: &LValue, env: &Env) -> Result<Value> {
         match target {
+            LValue::Slot(i) => Ok(env.slot(*i)),
             LValue::Symbol(name) | LValue::Local(name) => match env.get(name) {
                 Some(v) => Ok(v),
                 None => self.err(format!("undefined symbol: {name}")),
@@ -825,11 +934,17 @@ impl Interp {
         match target {
             LValue::Symbol(name) => {
                 if env.get(name).is_none() {
-                    // Nasal: un simbolo nuovo finisce nel namespace locale
-                    env.set_local(name.clone(), value);
+                    // Nasal: un simbolo nuovo finisce nel namespace locale (e
+                    // **non** in uno slot: un locale dichiarato più avanti non
+                    // è ancora visibile)
+                    env.define(name, value.clone());
                 } else {
                     env.set(name.clone(), value);
                 }
+                Ok(())
+            }
+            LValue::Slot(i) => {
+                env.set_slot(*i, value);
                 Ok(())
             }
             LValue::Local(name) => {
@@ -877,7 +992,7 @@ impl Interp {
                     }
                     Value::Hash(h) => {
                         let k = Key::from_value(&i).ok_or_else(|| {
-                            EvalErr::Error(self.make_err("container index not scalar"))
+                            EvalErr::Error(Box::new(self.make_err("container index not scalar")))
                         })?;
                         h.borrow_mut().set(k, value);
                         Ok(())
@@ -893,7 +1008,14 @@ impl Interp {
             msg: msg.into(),
             src: self.src.clone(),
             line: self.line,
-            stack: Vec::new(),
+            // La pila delle chiamate: è ciò che rende leggibile un errore
+            // dentro un listener o una procedura (`callback`, `invoke`, …).
+            // Il C la stampa come "called from: …"; anche noi (`Error::render`).
+            stack: self
+                .frames
+                .iter()
+                .map(|f| (f.src.clone(), f.line))
+                .collect(),
         }
     }
 
@@ -933,9 +1055,10 @@ impl Interp {
                 Ok(Value::Num(bytes[i as usize] as f64))
             }
             Value::Hash(h) => {
-                let k = Key::from_value(idx)
-                    .ok_or_else(|| EvalErr::Error(self.make_err("container index not scalar")))?;
-                Ok(h.borrow().get(&k).cloned().unwrap_or(Value::Nil))
+                let k = Key::from_value(idx).ok_or_else(|| {
+                    EvalErr::Error(Box::new(self.make_err("container index not scalar")))
+                })?;
+                Ok(h.borrow().get(&k).unwrap_or(Value::Nil))
             }
             _ => self.err("extract from non-container"),
         }
@@ -988,7 +1111,7 @@ impl Interp {
                     return Ok(v.clone());
                 }
                 // Ereditarietà: `parents: [ ... ]` (Nasal 1.x)
-                let parents = h.borrow().get(&Key::Str(Str::from("parents"))).cloned();
+                let parents = h.borrow().get(&Key::Str(Str::from("parents")));
                 if let Some(Value::Vec(parents)) = parents {
                     let list = parents.borrow().clone();
                     for p in list {
@@ -1015,15 +1138,78 @@ impl Interp {
     // ----------------------------------------------------------------------
 
     pub fn call(&mut self, f: &Value, me: Value, args: Vec<Value>) -> Result<Value> {
+        // Chiamata senza namespace del chiamante (i builtin): si usa il globale.
+        self.call_in(f, me, args, None, &self.globals.clone())
+    }
+
+    /// `call()` con il namespace in più di Nasal (`lib.c`, `f_call`): i suoi
+    /// membri entrano nel namespace della chiamata, come gli argomenti con nome.
+    pub fn call_with_ns(
+        &mut self,
+        f: &Value,
+        me: Value,
+        args: Vec<Value>,
+        ns: Option<Value>,
+    ) -> Result<Value> {
+        let globals = self.globals.clone();
+        self.call_in(f, me, args, ns, &globals)
+    }
+
+    /// `call` con il namespace del **chiamante** esplicito: serve al `caller()`
+    /// (`lib.c`, `f_caller`), che restituisce quel namespace come hash.
+    pub fn call_in(
+        &mut self,
+        f: &Value,
+        me: Value,
+        args: Vec<Value>,
+        ns: Option<Value>,
+        caller_env: &Env,
+    ) -> Result<Value> {
+        // A/B provvisorio (`docs/backlog.md` §3 punto 0): con
+        // `FG_NASAL_INCLUDE_NS=caller` un **chunk** (nessun locale: è ciò che
+        // produce `compile`, cioè `io.include`) chiamato con un namespace gira
+        // dentro quel namespace, come `naCall(…, callns)` in `code.c`.
+        if let (Value::Func(func), Some(Value::Hash(h))) = (f, &ns)
+            && func.def.locals.is_empty()
+            && let Some(target) = h.borrow().frame_env()
+            && crate::builtins::include_in_caller_ns()
+        {
+            let saved_src = std::mem::replace(&mut self.src, func.def.src.clone());
+            let saved_line = self.line;
+            let result = self.exec_block(&func.def.body, &target);
+            self.src = saved_src;
+            self.line = saved_line;
+            return match result {
+                Ok(Flow::Normal(v)) => Ok(v),
+                Ok(Flow::Break(_) | Flow::Continue(_)) => {
+                    self.err("break/continue fuori da un ciclo")
+                }
+                Err(EvalErr::Return(v)) => Ok(v),
+                Err(e) => Err(e),
+            };
+        }
         match f {
             Value::Builtin(name) => builtins::call(self, name, &me, &args),
             Value::Func(func) => {
                 if self.depth >= self.max_depth {
                     return self.err("function call recursion depth exceeded");
                 }
-                let env = Frame::child(&func.env);
+                // Frame di **funzione**: slot dimensionati dalla tabella dei
+                // locali (parametri + `var`), letture statiche per indice.
+                let env = Frame::func_frame(
+                    &func.env.clone(),
+                    func.def.locals.clone(),
+                    func.def.locals.len(),
+                );
                 env.define("me", me);
                 env.define("arg", Value::vec(args.clone()));
+                if let Some(Value::Hash(extra)) = &ns {
+                    let pairs: Vec<(crate::value::Key, Value)> =
+                        extra.borrow().iter().into_iter().collect();
+                    for (k, v) in pairs {
+                        env.define(&k.to_value().to_string(), v);
+                    }
+                }
 
                 // Parametri posizionali + default + variadico
                 for (i, p) in func.def.params.iter().enumerate() {
@@ -1034,6 +1220,8 @@ impl Interp {
                             None => Value::Nil,
                         },
                     };
+                    // Lo slot è la prima occorrenza del nome nella tabella; se
+                    // non c'è (funzione costruita a mano) resta un nome.
                     env.set_local(p.clone(), v);
                 }
                 if let Some(rest) = &func.def.rest {
@@ -1043,11 +1231,23 @@ impl Interp {
                 }
 
                 self.depth += 1;
-                self.frames.push((self.src.clone(), self.line));
+                self.frames.push(CallFrame {
+                    env: caller_env.clone(),
+                    func: Value::Func(func.clone()),
+                    src: self.src.clone(),
+                    line: self.line,
+                });
+                // Un errore **dentro** una funzione si attribuisce al file in cui
+                // la funzione è definita, non all'ultimo file eseguito: senza
+                // questo, una callback di un file incluso veniva riportata su
+                // `std.nas` (l'ultimo `io.include`) con una riga che era un
+                // commento, e la diagnosi era inutile.
+                let saved_src = std::mem::replace(&mut self.src, func.def.src.clone());
                 let saved_line = self.line;
                 let result = self.exec_block(&func.def.body, &env);
                 self.frames.pop();
                 self.depth -= 1;
+                self.src = saved_src;
                 self.line = saved_line;
                 match result {
                     // Ritorno implicito: l'ultimo valore del corpo
@@ -1064,7 +1264,17 @@ impl Interp {
     }
 
     /// Pila delle chiamate (per `caller()`): `(sorgente, riga)`.
-    pub fn frames(&self) -> &[(Rc<str>, u32)] {
+    /// Nome del sorgente in esecuzione (per `caller()` e i messaggi).
+    pub fn source_name(&self) -> Rc<str> {
+        self.src.clone()
+    }
+
+    /// Riga corrente nel sorgente in esecuzione.
+    pub fn source_line(&self) -> u32 {
+        self.line
+    }
+
+    pub fn call_frames(&self) -> &[CallFrame] {
         &self.frames
     }
 
@@ -1092,31 +1302,29 @@ impl Interp {
         if self.depth >= self.max_depth {
             return self.err("call stack overflow");
         }
-        let vars: std::collections::HashMap<Str, Value> = named
-            .iter()
-            .map(|(k, v)| {
-                let name: Str = match k {
-                    Key::Str(s) => s.clone(),
-                    Key::Num(bits) => Str::from(num::fromnum(f64::from_bits(*bits))),
-                };
-                (name, v.clone())
-            })
-            .collect();
-        let env = Rc::new(Frame {
-            vars: RefCell::new(vars),
-            parent: Some(func.env.clone()),
-        });
+        let env = Frame::func_frame(
+            &func.env.clone(),
+            func.def.locals.clone(),
+            func.def.locals.len(),
+        );
+        for (k, v) in named.iter() {
+            let name: Str = match k {
+                Key::Str(s) => s.clone(),
+                Key::Num(bits) => Str::from(num::fromnum(f64::from_bits(bits))),
+            };
+            env.vars.insert(name, v.clone());
+        }
         env.define("me", me);
 
         // `checkNamedArgs`: obbligatori presenti, default per gli opzionali,
         // vettore vuoto per il variadico.
         for p in &func.def.params {
-            if env.vars.borrow().get(p).is_none() {
+            if !env.has(p) {
                 return self.err(format!("Missing arg: {p}"));
             }
         }
         for (p, default) in func.def.params.iter().zip(func.def.defaults.iter()) {
-            if env.vars.borrow().get(p).is_none() {
+            if !env.has(p) {
                 let v = match default {
                     Some(d) => self.eval_default(d)?,
                     None => Value::Nil,
@@ -1125,7 +1333,7 @@ impl Interp {
             }
         }
         if let Some(rest) = &func.def.rest {
-            if env.vars.borrow().get(rest).is_none() {
+            if !env.has(rest) {
                 env.set_local(rest.clone(), Value::new_vec());
             }
         }
