@@ -1170,7 +1170,31 @@ impl Interp {
                         }
                     }
                 }
-                self.err(format!("No such member: {name}"))
+                // Il messaggio dice **su quale oggetto** si è cercato: senza,
+                // «No such member: normpath» non distingue il modulo `string`
+                // del C da un `string` parziale definito in Nasal da
+                // `std/string.nas` (era esattamente questa l'ambiguità che
+                // bloccava la diagnosi di `io.include`).
+                let keys: Vec<String> = h
+                    .borrow()
+                    .keys()
+                    .into_iter()
+                    .take(6)
+                    .filter_map(|k| match k {
+                        Key::Str(s) => Some(s.to_string()),
+                        Key::Num(_) => None,
+                    })
+                    .collect();
+                self.err(format!(
+                    "No such member: {name} (hash with {} members: {}{})",
+                    h.borrow().len(),
+                    keys.join(","),
+                    if h.borrow().len() > keys.len() {
+                        ",…"
+                    } else {
+                        ""
+                    }
+                ))
             }
             Value::Ghost(g) => match self.app_member(*g, name) {
                 Some(v) => Ok(v),
@@ -1215,29 +1239,6 @@ impl Interp {
         ns: Option<Value>,
         caller_env: &Env,
     ) -> Result<Value> {
-        // A/B provvisorio (`docs/backlog.md` §3 punto 0): con
-        // `FG_NASAL_INCLUDE_NS=caller` un **chunk** (nessun locale: è ciò che
-        // produce `compile`, cioè `io.include`) chiamato con un namespace gira
-        // dentro quel namespace, come `naCall(…, callns)` in `code.c`.
-        if let (Value::Func(func), Some(Value::Hash(h))) = (f, &ns)
-            && func.def.locals.is_empty()
-            && let Some(target) = h.borrow().frame_env()
-            && crate::builtins::include_in_caller_ns()
-        {
-            let saved_src = std::mem::replace(&mut self.src, func.def.src.clone());
-            let saved_line = self.line;
-            let result = self.exec_block(&func.def.body, &target);
-            self.src = saved_src;
-            self.line = saved_line;
-            return match result {
-                Ok(Flow::Normal(v)) => Ok(v),
-                Ok(Flow::Break(_) | Flow::Continue(_)) => {
-                    self.err("break/continue fuori da un ciclo")
-                }
-                Err(EvalErr::Return(v)) => Ok(v),
-                Err(e) => Err(e),
-            };
-        }
         match f {
             Value::Builtin(name) => builtins::call(self, name, &me, &args),
             Value::Func(func) => {

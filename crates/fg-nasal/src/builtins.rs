@@ -83,14 +83,6 @@ fn arg(args: &[Value], i: usize) -> Value {
 }
 
 /// `ARGERR()` di lib.c.
-/// L'A/B dell'include è **provvisorio**: si legge una volta sola
-/// (`FG_NASAL_INCLUDE_NS=caller`), si confrontano gli elenchi di errori, e poi
-/// si tiene una sola strada (vedi `docs/backlog.md` §3 punto 0).
-pub fn include_in_caller_ns() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("FG_NASAL_INCLUDE_NS").is_ok_and(|v| v == "caller"))
-}
-
 pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<Value> {
     let _ = me;
     match name {
@@ -511,19 +503,6 @@ pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<V
             Ok(arg(args, 0))
         }
         "bind" => {
-            // A/B (provvisorio, `docs/backlog.md` §3 punto 0): `FG_NASAL_INCLUDE_NS=caller`
-            // fa girare il file incluso nel namespace di chi include
-            // (`func->namespace = hash`, `code.c::naCall`).
-            if include_in_caller_ns()
-                && let Some(Value::Hash(h)) = args.get(1)
-                && let Some(env) = h.borrow().frame_env()
-                && let Some(Value::Func(f)) = args.first()
-            {
-                return Ok(Value::Func(std::rc::Rc::new(crate::value::Func {
-                    def: f.def.clone(),
-                    env,
-                })));
-            }
             // Diagnosi: `io.nas` fa `bind(code, ns, fn)`; quando uno dei tre non
             // è del tipo giusto, `ARGERR` da solo non dice quale (e questo
             // chiamante non si può vedere dallo stack).

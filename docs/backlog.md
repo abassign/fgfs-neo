@@ -90,28 +90,19 @@ implementato meglio e **misurabile**: 57 listener (vs 32), 2 954 proprietà (vs
 2 779), `values`/`stat`/`aircraft` risolti. Le cinque regole di bootstrap
 scoperte e applicate sono in `docs/nasal-rust.md` §2.d. Restano, in ordine:
 
-0. **La semantica di `io.include`** — chi possiede i `var` del file incluso.
-   **A/B fatto due volte** (`FG_NASAL_INCLUDE_NS=caller|module`), la seconda
-   dopo le correzioni di `getChild`/`~=`/`setlistener`: risultato **identico**.
-   `module` = 47 moduli / 7 errori; `caller` = 46 / 8, con lo stesso scambio:
-
-   ```
-   < emesary.nas: No such member: Hash          (module)
-   > emesary.nas: undefined symbol: std         (caller)
-   > std.nas:     No such member: normpath      (caller)
-   ```
-
-   La misura dei membri l'ho già fatta: `globals.string` ha **34 membri,
-   `normpath` compreso**, in *entrambe* le modalità (`Nasal modulo string: 34
-   membri [normpath,…]`). Quindi in modalità `caller` la parola `string` dentro
-   `io.include` **non** è `globals.string`: è qualcos'altro che arriva dallo
-   scope cambiato. Il default resta `module`.
-   **Prossima misura** ( strumento da aggiungere, 10 righe): un trace sulle
-   **letture di membro** (`Expr::Member` in `Interp::eval`), come quello già
-   fatto per `getprop`, limitato a `string.*`: dice su quale oggetto si sta
-   leggendo `normpath` in modalità `caller`. Con quella risposta si decide se
-   `io.include` debba girare nel namespace del chiamante (come dice
-   `code.c::naCall`) o se il difetto sia altrove;
+0. **`io.include`: chi possiede i `var` del file incluso** — **risolto per metà,
+   con la risposta empirica.** A/B fatto due volte
+   (`FG_NASAL_INCLUDE_NS=caller|module`, oggi rimosso): `module` 47 moduli/7
+   errori, `caller` 46/8. La diagnostica nuova («No such member: X (hash with N
+   members: …)») ha dato la causa esatta: in modalità `caller` la parola
+   `string` dentro `io.include` è un hash con **2 membri `parents,new`** — il
+   `string` *parziale* che `fgdata/Nasal/std/string.nas:109` definisce
+   (`var string = {parents: [String]}`). Cioè: eseguire l'incluso nel namespace
+   del chiamante fa atterrare anche un **`string` che ombreggia il modulo C**, e
+   `io.include` (`io.nas:69`, `string.normpath`) usa il modulo C. Il default
+   resta `module`; la strada per `std.Hash` è quindi far vedere a `io.include`
+   il modulo `string` del C esplicitamente (o far sì che `std/string.nas`
+   definisca il suo `string` altrove), non cambiare il namespace dell'include;
 1. **`caller()` deve dare il namespace del chiamante** — è il vero ostacolo:
    in FG un frame *è* un hash (`lib.c`, `f_caller` → `frame->locals`) e
    `io.nas:78` fa `contains(caller()[0], module)` per non ricaricare un modulo.

@@ -369,6 +369,11 @@ arriva più avanti e altri due moduli (`controls.nas`, `hdr.nas`) mostrano
 «nil in numeric context» — cioè proprietà che FG ha all'avvio e noi no: è la
 classe «proprietà lato motore», la prossima lista da popolare.
 
+Il messaggio `No such member` ora nomina **l'oggetto** (`hash with N members:
+…`): è così che si è visto che in modalità "namespace del chiamante" la parola
+`string` finisce per essere il `string` parziale di `std/string.nas:109`
+(`{parents, new}`) e non il modulo C — motivo per cui l'A/B resta su `module`.
+
 Corpus: `17-concat-vettori.nas` (verificato con l'oracolo) fissa `~`/`~=` sui
 vettori; il test isolato `props_node_from_fgdata_works_on_our_low_level`
 (`#[ignore]`, richiede `$FG_ROOT`) prova **15 membri** di `props.Node` più la
