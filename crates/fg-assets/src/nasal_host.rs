@@ -145,6 +145,10 @@ pub struct FgNasalHost {
     files: Vec<PathBuf>,
     /// callback Nasal da eseguire (listener, timer): le esegue `Interp::pump`
     callbacks: Vec<(Value, Value, Vec<Value>)>,
+    /// Callback che FG esegue **dentro** la chiamata: l'`initial` di
+    /// `setlistener` (`NasalSys::setListener` chiama subito). L'interprete le
+    /// esegue appena questa chiamata ritorna (`take_immediate_calls`).
+    immediate: Vec<(Value, Value, Vec<Value>)>,
     /// script da eseguire subito (`io.include`), come in FG
     scripts: Vec<(String, String)>,
     /// radice per `read_properties`: `/nasal/io`
@@ -184,6 +188,7 @@ impl FgNasalHost {
             search: Vec::new(),
             detached: 0,
             callbacks: Vec::new(),
+            immediate: Vec::new(),
             scripts: Vec::new(),
             clock: 0.0,
             dialogs_open: Vec::new(),
@@ -349,9 +354,13 @@ impl FgNasalHost {
     }
 
     /// Cerca un file fra le cartelle note (`io.include`, `read_properties`).
+    /// Risolve un percorso **esistente** (file *o* directory: `stat`,
+    /// `directory` e `io.subdirectories` di fgdata lavorano sulle directory, e
+    /// chiedendo `is_file()` tornavano `nil` — era il motivo per cui
+    /// `modules.nas` si fermava su `foreach` di un non-vettore).
     pub fn resolve(&self, path: &str) -> Option<PathBuf> {
         let p = Path::new(path);
-        if p.is_absolute() && p.is_file() {
+        if p.is_absolute() && p.exists() {
             return Some(p.to_path_buf());
         }
         // `Aircraft/<nome>/…` → percorso relativo alla radice dell'aereo
@@ -361,12 +370,12 @@ impl FgNasalHost {
         for base in &self.search {
             if let Some((_, tail)) = rel {
                 let c = base.join(tail);
-                if c.is_file() {
+                if c.exists() {
                     return Some(c);
                 }
             }
             let c = base.join(path);
-            if c.is_file() {
+            if c.exists() {
                 return Some(c);
             }
         }
@@ -401,7 +410,9 @@ impl FgNasalHost {
         if initial != 0.0 {
             let id = self.tree.get_or_create(&fg_props::normalize(&path));
             let node = Value::ghost(NODE_TAG, id as u64);
-            self.callbacks.push((func, Value::Nil, vec![node]));
+            // **Subito**, non al prossimo `pump`: in FG `setListener` chiama la
+            // funzione dentro la chiamata (vedi `Host::take_immediate_calls`).
+            self.immediate.push((func, Value::Nil, vec![node]));
         }
         Ok(Value::Num(id as f64))
     }
@@ -663,6 +674,10 @@ pub fn from_prop(v: &PropValue) -> Value {
 impl fg_nasal::Host for FgNasalHost {
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
+    }
+
+    fn take_immediate_calls(&mut self) -> Vec<(Value, Value, Vec<Value>)> {
+        std::mem::take(&mut self.immediate)
     }
 
     fn call(&mut self, name: &str, me: &Value, args: &[Value]) -> Result<Value, String> {
@@ -2031,7 +2046,7 @@ impl NasalRuntime {
             let last: Vec<String> = tail
                 .iter()
                 .rev()
-                .take(6)
+                .take(20)
                 .rev()
                 .map(|(src, line)| format!("{src}:{line}"))
                 .collect();
@@ -2474,7 +2489,7 @@ pub fn find_set_file(root: &Path) -> Option<PathBuf> {
 /// Percorso `Aircraft/<nome>/…` o relativo → file reale.
 pub fn resolve_in(search: &[PathBuf], path: &str) -> Option<PathBuf> {
     let p = Path::new(path);
-    if p.is_absolute() && p.is_file() {
+    if p.is_absolute() && p.exists() {
         return Some(p.to_path_buf());
     }
     let rel = path
@@ -2483,12 +2498,12 @@ pub fn resolve_in(search: &[PathBuf], path: &str) -> Option<PathBuf> {
     for base in search {
         if let Some((_, tail)) = rel {
             let c = base.join(tail);
-            if c.is_file() {
+            if c.exists() {
                 return Some(c);
             }
         }
         let c = base.join(path);
-        if c.is_file() {
+        if c.exists() {
             return Some(c);
         }
     }

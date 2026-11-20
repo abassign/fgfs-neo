@@ -368,9 +368,14 @@ impl FgNasalHost {
                 };
                 let idx = num_arg(argv.get(1));
                 let create = truthy(argv.get(2));
+                // `SGPropertyNode::getChild(name, index)`: l'indice **0** è il
+                // primo figlio con quel nome, che nel nostro albero (e in FG) si
+                // chiama `nome`, non `nome[0]`. Con `[0]` il nodo non si trovava
+                // e `props.Node.getChild(x, 0)` tornava `nil` — il difetto che
+                // faceva fallire `aircraft.nas` (`nodeList`/`getPath`).
                 let seg = match idx {
+                    Some(0.0) | None => nm,
                     Some(i) => format!("{nm}[{}]", i as i64),
-                    None => nm,
                 };
                 let path = self.join(node, &seg);
                 let id = if create {

@@ -1,0 +1,14 @@
+# `~` e `~=` concatenano **vettori** con vettori (`code.c::evalCat`) e stringhe
+# con tutto il resto: `fgdata/Nasal/props.nas` fa `list ~= nodeList(i)`.
+var a = [1, 2];
+var b = [3];
+print("cat=", size(a ~ b), " ", (a ~ b)[2]);
+a ~= b;
+print("cat-eq=", size(a), " ", a[2]);
+var s = "";
+s ~= "x";
+s ~= "y";
+print("str=", s);
+var v = [];
+foreach (var i; [1, 2, 3]) v ~= [i * 2];
+print("loop=", size(v), " ", v[2]);

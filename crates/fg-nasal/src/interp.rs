@@ -121,6 +121,16 @@ pub trait Host {
         Ok(0)
     }
 
+    /// Callback che FG esegue **dentro** la chiamata dell'host: oggi solo la
+    /// chiamata iniziale di `setlistener` (`init != 0`). L'host non rientra
+    /// nell'interprete; le accoda qui e l'interprete le esegue appena la
+    /// chiamata all'host ritorna, cioè prima dell'istruzione successiva —
+    /// che è esattamente la semantica di FG (`view.nas` ci conta: `m.reset()`
+    /// legge quello che la callback iniziale ha appena creato).
+    fn take_immediate_calls(&mut self) -> Vec<(Value, Value, Vec<Value>)> {
+        Vec::new()
+    }
+
     /// Script da eseguire subito (`io.include`): `(nome, sorgente)`.
     fn take_scripts(&mut self) -> Vec<(String, String)> {
         Vec::new()
@@ -285,6 +295,12 @@ impl Interp {
             return self.err(format!("undefined symbol: {name}"));
         };
         let r = host.call(name, me, args);
+        // Le chiamate "immediate" dell'host (l'`initial` di `setlistener`)
+        // girano **qui**, prima di tornare al chiamante Nasal.
+        let immediate = host.take_immediate_calls();
+        for (f, me, args) in immediate {
+            self.call(&f, me, args)?;
+        }
         // `io.include` chiede di eseguire un file *subito*, come in FG: gli
         // script accodati dall'host girano prima di tornare al chiamante.
         let scripts = match self.app.as_mut() {
@@ -647,10 +663,15 @@ impl Interp {
     }
 
     /// `stringify`: stringa o numero formattato.
+    ///
+    /// Il messaggio è quello di FG («non-scalar in string context») con il
+    /// **tipo** in parentesi: senza, in una catena `a ~ b ~ c` non si sa quale
+    /// operando sia. Il confronto differenziale guarda stdout e codice
+    /// d'uscita, non questi messaggi (corpus `nasal-diff.sh`).
     fn stringify(&self, v: &Value) -> Result<Value> {
         match v.to_str_value() {
             Some(s) => Ok(s),
-            None => self.err("non-scalar in string context"),
+            None => self.err(format!("non-scalar in string context ({})", v.type_name())),
         }
     }
 
@@ -905,14 +926,27 @@ impl Interp {
             BinOp::Sub => Ok(Value::Num(self.numify(l)? - self.numify(r)?)),
             BinOp::Mul => Ok(Value::Num(self.numify(l)? * self.numify(r)?)),
             BinOp::Div => Ok(Value::Num(self.numify(l)? / self.numify(r)?)),
-            BinOp::Cat => {
-                let ls = self.stringify(l)?;
-                let rs = self.stringify(r)?;
-                let mut s = String::new();
-                s.push_str(ls.as_str().unwrap_or(""));
-                s.push_str(rs.as_str().unwrap_or(""));
-                Ok(Value::str(&s))
-            }
+            // `~=` è `OP_CAT` in scrittura: come `~`, concatena **vettori** con
+            // vettori (`code.c::evalCat`) e stringhe con tutto il resto. Era la
+            // sola strada che mancava: `list ~= nodeList(i)` in
+            // `fgdata/Nasal/props.nas` (`nodeList`) moriva con «non-scalar in
+            // string context» e faceva fallire `aircraft.nas` (misurato
+            // 2026-11-20).
+            BinOp::Cat => match (l, r) {
+                (Value::Vec(x), Value::Vec(y)) => {
+                    let mut out = x.borrow().clone();
+                    out.extend(y.borrow().iter().cloned());
+                    Ok(Value::vec(out))
+                }
+                _ => {
+                    let ls = self.stringify(l)?;
+                    let rs = self.stringify(r)?;
+                    let mut s = String::new();
+                    s.push_str(ls.as_str().unwrap_or(""));
+                    s.push_str(rs.as_str().unwrap_or(""));
+                    Ok(Value::str(&s))
+                }
+            },
             BinOp::BitAnd => Ok(Value::Num(
                 ((self.numify(l)? as i32) & (self.numify(r)? as i32)) as f64,
             )),

@@ -354,6 +354,26 @@ Cioè: i due errori rimasti passano da `props.nas` (il `props.Node` di fgdata) e
 da `io.subdirectories` — non da `aircraft.nas` stesso. È l'informazione che
 mancava per chiudere i due casi.
 
+### 2.f.c Tre difetti di fedeltà trovati coi test (2026-11-20, sera)
+
+Ognuno scoperto da una prova mirata, non leggendo:
+
+| difetto | come si vedeva | regola di FG |
+|---|---|---|
+| `getChild(name, 0)` tornava `nil` | `props.Node` di fgdata: `nodeList` → `getPath()` su nil | l'indice **0** è il primo figlio, che si chiama `nome` (non `nome[0]`): `SGPropertyNode::getChild` |
+| `x ~= vettore` dava «non-scalar in string context» | `props.nas:439` `list ~= nodeList(i)` → `aircraft.nas` non caricava | `~`/`~=` concatenano **vettori** (`code.c::evalCat`) |
+| `setlistener(…, init=1)` era **accodata** al frame dopo | `view.nas` faceva `m.reset()` prima della callback iniziale (`me.list` nil) | il C++ (`NasalSys::setListener`) chiama la funzione **dentro** la chiamata: ora `Host::take_immediate_calls` la fa eseguire appena l'host ritorna (l'host non rientra nell'interprete) |
+
+Il terzo è quello che ha spostato di più: con la callback sincrona `view.nas`
+arriva più avanti e altri due moduli (`controls.nas`, `hdr.nas`) mostrano
+«nil in numeric context» — cioè proprietà che FG ha all'avvio e noi no: è la
+classe «proprietà lato motore», la prossima lista da popolare.
+
+Corpus: `17-concat-vettori.nas` (verificato con l'oracolo) fissa `~`/`~=` sui
+vettori; il test isolato `props_node_from_fgdata_works_on_our_low_level`
+(`#[ignore]`, richiede `$FG_ROOT`) prova **15 membri** di `props.Node` più la
+sincronia di `setlistener`, in un secondo, senza il viewer.
+
 ### 2.g Il numero di mesh è una misura (e un falso allarme utile)
 
 Durante i test la scena del G91 è passata da 1 760 a 3 223 mesh. Attribuito:

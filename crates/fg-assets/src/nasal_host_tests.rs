@@ -480,3 +480,128 @@ fn io_include_and_included_files() {
     );
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// Isolamento di `props.Node` di fgdata, senza il viewer.
+///
+/// `#[ignore]`: richiede `$FG_ROOT`. Si lancia con
+/// `FG_ROOT=… cargo test -p fg-assets -- --ignored props_node`
+///
+/// Ogni metodo è provato in una `run_source` **separata**: un errore non
+/// nasconde i successivi, quindi il test dice *quali* membri del `props.Node`
+/// di fgdata non funzionano sul nostro livello basso — la domanda che il trace
+/// del renderer poneva senza rispondere.
+#[test]
+#[ignore]
+fn props_node_from_fgdata_works_on_our_low_level() {
+    let Ok(root) = std::env::var("FG_ROOT") else {
+        eprintln!("FG_ROOT non impostato: test saltato");
+        return;
+    };
+    let fg = std::path::PathBuf::from(root);
+    let mut rt = NasalRuntime::new(vec![fg.clone()]);
+    // Come `load_core`: ogni file è un **modulo**, e un modulo il cui hash
+    // esiste già (`props`) lo arricchisce invece di sostituirlo.
+    for f in ["Nasal/props.nas", "Nasal/globals.nas", "Nasal/string.nas"] {
+        let path = fg.join(f);
+        if path.exists() {
+            let src = std::fs::read_to_string(&path).unwrap();
+            let module = f.rsplit('/').next().unwrap().trim_end_matches(".nas");
+            rt.run_module(&src, f, module);
+        }
+    }
+
+    let cases = [
+        (
+            "valore",
+            r#"var n = props.globals.getNode("/prova/n", 1); n.setValue(5); setprop("/r", n.getValue());"#,
+        ),
+        (
+            "double",
+            r#"var n = props.globals.getNode("/prova/n", 1); n.setDoubleValue(2.5); setprop("/r", n.getDoubleValue());"#,
+        ),
+        (
+            "bool",
+            r#"var n = props.globals.getNode("/prova/b", 1); n.setBoolValue(1); setprop("/r", n.getBoolValue());"#,
+        ),
+        (
+            "int",
+            r#"var n = props.globals.getNode("/prova/i", 1); n.setIntValue(3); setprop("/r", n.getIntValue());"#,
+        ),
+        (
+            "path",
+            r#"var n = props.globals.getNode("/prova/n", 1); setprop("/r", n.getPath());"#,
+        ),
+        (
+            "nome",
+            r#"var n = props.globals.getNode("/prova/n", 1); setprop("/r", n.getName());"#,
+        ),
+        (
+            "tipo",
+            r#"var n = props.globals.getNode("/prova/n", 1); setprop("/r", n.getType());"#,
+        ),
+        // In FG `getChild(nome, indice, crea=0)`: il secondo argomento è
+        // l'**indice**, non "crea" (era l'errore della prima stesura).
+        (
+            "figlio",
+            r#"var n = props.globals.getNode("/prova", 1); setprop("/r", n.getChild("n", 0).getName());"#,
+        ),
+        (
+            "figli",
+            r#"var n = props.globals.getNode("/prova", 1); setprop("/r", size(n.getChildren()));"#,
+        ),
+        (
+            "initNode",
+            r#"var n = props.globals.getNode("/prova", 1); setprop("/r", n.initNode("z", 1).getValue());"#,
+        ),
+        (
+            "indice",
+            r#"var n = props.globals.getNode("/prova/n", 1); setprop("/r", n.getIndex());"#,
+        ),
+        (
+            "uguale",
+            r#"var n = props.globals.getNode("/prova/n", 1); setprop("/r", n.equals(n));"#,
+        ),
+        (
+            "nodeList",
+            r#"setprop("/r", size(props.nodeList("/prova/n")));"#,
+        ),
+        // `wrapNode` vuole un **ghost** (`_getName(me._g, …)`), non un Node.
+        (
+            "wrapNode",
+            r#"var w = props.wrapNode(_globals()); setprop("/r", w.getPath());"#,
+        ),
+        // Percorso **relativo**, come lo usa fgdata (nessun `..`).
+        (
+            "nodo-di-nodo",
+            r#"var n = props.globals.getNode("/prova", 1); setprop("/r", n.getNode("n").getPath());"#,
+        ),
+    ];
+    // `setlistener(..., initial=1)` in FG chiama la callback **subito**, non
+    // alla fine del frame: `fgdata/Nasal/view.nas` ci conta (`m.reset()` legge
+    // `me.list`, che la callback iniziale ha appena creato).
+    rt.run_source(
+        r#"setlistener("/prova/sync", func(n) setprop("/prova/sync-visto", 1), 1);
+           setprop("/prova/sync-subito", getprop("/prova/sync-visto") == 1 ? 1 : 0);"#,
+        "probe.nas",
+    );
+    if let Some(e) = rt.errors.last() {
+        eprintln!("props.Node ROTTO -- setlistener iniziale: {e}");
+    }
+    eprintln!(
+        "setlistener iniziale sincrono: {:?}",
+        rt.prop_map().get("/prova/sync-subito")
+    );
+
+    let mut broken = Vec::new();
+    for (name, src) in cases {
+        rt.run_source(src, "probe.nas");
+        if let Some(e) = rt.errors.last() {
+            broken.push(format!("{name}: {e}"));
+            rt.errors.clear();
+        }
+    }
+    for b in &broken {
+        eprintln!("props.Node ROTTO -- {b}");
+    }
+    assert!(broken.is_empty(), "membri rotti: {broken:#?}");
+}
