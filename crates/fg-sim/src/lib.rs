@@ -7,10 +7,14 @@
 //! * **websocket mirror** (`/PropertyTreeMirror/<path>`, [`mirror`]): FG pushes
 //!   the tree once and then only the changed values (~10 Hz), which is what the
 //!   live viewer uses by default. Shared memory comes later.
+//!
+//! [`paths`] resolves where the *external* FlightGear trees live (data, build,
+//! aircraft): run time, never compile time.
 
 pub mod jsbsim;
 pub mod mirror;
 pub mod net_fdm;
+pub mod paths;
 pub mod rates;
 pub mod ws;
 

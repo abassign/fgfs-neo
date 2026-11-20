@@ -230,6 +230,12 @@ impl Jsbsim {
         let learned = read_learned(&cfg);
         merge_seeds(&mut cfg.seed, learned);
         let mut attempts = 0;
+        // The property that made the previous attempt abort. JSBSim does not
+        // always name the offender (a `<script>` `<set>` only throws), so if the
+        // same one comes back the list has stopped growing: the model depends on
+        // FlightGear's own tree and no amount of retries will help. Fail fast
+        // instead of spending a hundred JSBSim launches (~25 s) pretending.
+        let mut previous: Option<String> = None;
         loop {
             attempts += 1;
             match Self::try_start(&cfg, timeout) {
@@ -243,12 +249,31 @@ impl Jsbsim {
                     // root has another name, so the error carries its own path
                     // (looking at `root_log` missed every property and turned a
                     // learnable model into a dead FDM).
-                    let Some(property) = error_log_path(&e)
-                        .and_then(|log| missing_property(&log))
-                        .or_else(|| missing_property(&root_log(&cfg)))
-                    else {
+                    let log = error_log_path(&e).unwrap_or_else(|| root_log(&cfg));
+                    let missing = missing_properties(&log);
+                    let Some(property) = missing.last().cloned() else {
                         return Err(e);
                     };
+                    // One round per property was the wrong shape: JSBSim
+                    // validates the whole `<output>` list while loading, so a
+                    // model with a hundred FlightGear-side properties cost a
+                    // hundred JSBSim launches (~0.25 s each) *and* the note it
+                    // printed last was the same every time — the renderer asked
+                    // that property to be streamed, so it stayed "missing" at
+                    // the end of the log and the real offender was never seeded.
+                    // Take them all.
+                    let learn = missing.len();
+                    if previous.as_deref() == Some(property.as_str()) {
+                        let reason = format!(
+                            "il modello {} chiede proprietà che solo FlightGear crea \
+                             ({property}) e non ne nomina altre: l'FDM non è eseguibile in \
+                             autonomia (usa --fg, o un aereo senza sistemi FG-only)",
+                            cfg.model_xml.display()
+                        );
+                        save_unrunnable(&cfg, &reason);
+                        anyhow::bail!("{reason}");
+                    }
+                    previous = Some(property.clone());
                     if attempts >= MAX_SEED_ATTEMPTS {
                         // Hundreds of FlightGear-side properties: this model's
                         // systems live in FG's property tree (the MD-11 asks for
@@ -262,13 +287,29 @@ impl Jsbsim {
                         save_unrunnable(&cfg, &reason);
                         anyhow::bail!("{reason}");
                     }
-                    log::info!(
-                        "FDM: il modello chiede {property} (che FG crea): lo passo come default e riprovo"
-                    );
+                    if attempts > 1 && attempts % 25 == 0 {
+                        log::info!(
+                            "FDM: {attempts} proprietà imparate finora (ultima: {property}) — \
+                             il modello dipende da FlightGear, ogni giro è un avvio di JSBSim"
+                        );
+                    } else {
+                        log::debug!(
+                            "FDM: il modello chiede {property} (che FG crea): lo passo come default e riprovo"
+                        );
+                    }
                     merge_seeds(
                         &mut cfg.seed,
-                        vec![(property.clone(), default_seed(&property))],
+                        missing
+                            .into_iter()
+                            .map(|path| {
+                                let value = default_seed(&path);
+                                (path, value)
+                            })
+                            .collect(),
                     );
+                    if learn > 1 {
+                        log::debug!("FDM: {learn} proprietà mancanti imparate in questo giro");
+                    }
                 }
             }
         }
@@ -728,7 +769,7 @@ impl Drop for Jsbsim {
 }
 
 /// How many times the seed discovery may add a property before giving up.
-const MAX_SEED_ATTEMPTS: usize = 120;
+const MAX_SEED_ATTEMPTS: usize = 400;
 
 /// Properties that must be *on* to be useful; everything else is learned as 0.
 fn default_seed(property: &str) -> f64 {
@@ -847,13 +888,29 @@ fn root_log(cfg: &Config) -> PathBuf {
 }
 
 /// Cache note for a model that cannot run on its own, keyed on the model file's
-/// size and mtime (a new or edited model is tried again).
+/// size and mtime (a new or edited model is tried again) **and on its path**:
+/// two copies of the same XML (`G91-R1B_HD` and `G91-R1B_HD-backup`) have the
+/// same size, mtime and FDM name, and the verdict of one must not silence the
+/// other.
 fn unrunnable_path(cfg: &Config) -> PathBuf {
     cache_root().join(format!(
-        "{}-{}-unrunnable.txt",
+        "{}-{}-{}-unrunnable.txt",
         sanitize(&cfg.aircraft_name),
-        cfg.fdm_port
+        cfg.fdm_port,
+        path_tag(&cfg.model_xml)
     ))
+}
+
+/// Short, stable fingerprint of a path (FNV-1a, 32 bit, hex) — it only has to
+/// keep cache files apart, so `DefaultHasher`'s version-to-version instability
+/// is not worth it.
+fn path_tag(path: &Path) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in path.to_string_lossy().as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
 }
 
 fn model_stamp(cfg: &Config) -> String {
@@ -904,29 +961,65 @@ fn error_log_path(error: &anyhow::Error) -> Option<PathBuf> {
 /// The name is not always a path: the deprecated `<sim-time-sec>` (an alias FG
 /// keeps alive for models that still use it) is a **root** property, and skipping
 /// it stopped the learning loop at the seventh property of the MD-11.
-fn missing_property(log: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(log).ok()?;
-    let tail = &text[text.len().saturating_sub(8 * 1024)..];
-    for line in tail.lines().rev() {
+/// Every property this attempt reported missing, in log order (deduplicated).
+///
+/// Two shapes matter: the model's own systems (`No node found for …`), on which
+/// the FDM aborts, and the properties the renderer itself asked to stream — an
+/// `<output>` element lists them and JSBSim checks each one while loading the
+/// model ("No property by the name … has been defined"). Seeding them all at
+/// once is what makes the learning loop finish in a couple of rounds.
+fn missing_properties(log: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    let start = text.len().saturating_sub(256 * 1024);
+    let start = (start..text.len())
+        .find(|at| text.is_char_boundary(*at))
+        .unwrap_or(0);
+    let tail = &text[start..];
+    let mut out: Vec<String> = Vec::new();
+    for line in tail.lines() {
         for (marker, suffix) in [
             ("No node found for ", ""),
             ("The property ", " does not exist"),
+            ("No property by the name ", " has been defined"),
         ] {
-            if let Some(rest) = line.split(marker).nth(1) {
-                let rest = rest.trim().trim_end_matches('.');
-                let rest = rest.strip_suffix(suffix).unwrap_or(rest).trim();
-                let plausible = !rest.is_empty()
-                    && rest.chars().all(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '[' | ']')
-                    })
-                    && !rest.chars().next().is_some_and(|c| c.is_ascii_digit());
-                if plausible {
-                    return Some(rest.to_string());
-                }
+            let Some(rest) = line.split(marker).nth(1) else {
+                continue;
+            };
+            let Some(path) = normalize_property(rest, suffix) else {
+                continue;
+            };
+            if !out.contains(&path) {
+                out.push(path);
             }
         }
     }
-    None
+    out.truncate(2000);
+    out
+}
+
+/// JSBSim prints the name the model used. An aircraft's `Systems/*.xml` writes
+/// `systems/gauges/…` (relative to the FDM root), while `--property=` and the
+/// tree want `/systems/…`: seeding the relative name created a *different*
+/// node. A name with no slash at all (`sim-time-sec`, an FG alias) is a JSBSim
+/// root property and stays as it is.
+fn normalize_property(rest: &str, suffix: &str) -> Option<String> {
+    let rest = rest.trim().trim_end_matches('.');
+    let rest = rest.strip_suffix(suffix).unwrap_or(rest).trim();
+    let plausible = !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '[' | ']'))
+        && !rest.chars().next().is_some_and(|c| c.is_ascii_digit());
+    if !plausible {
+        return None;
+    }
+    Some(if rest.contains('/') && !rest.starts_with('/') {
+        format!("/{rest}")
+    } else {
+        rest.to_string()
+    })
 }
 
 /// Ask the kernel to kill the child when **we** die, whatever kills us.
@@ -1011,6 +1104,15 @@ pub fn prepare_root(cfg: &Config) -> anyhow::Result<PathBuf> {
 /// The model XML with the renderer's I/O elements: JSBSim reads `<input>` and
 /// `<output>` from the aircraft config (`FGFDMExec::LoadModel`).
 fn with_inputs_and_outputs(xml: &str, cfg: &Config) -> String {
+    let (xml, dropped) = without_outputs(xml);
+    if dropped > 0 {
+        log::info!(
+            "FDM: {dropped} blocchi <output> dell'aereo tolti dalla copia: sono liste di \
+             log per JSBSim in piedi, con proprietà che crea FlightGear (il G91 elenca gli \
+             strumenti PHI), e JSBSim si ferma al caricamento del modello"
+        );
+    }
+    let xml = xml.as_str();
     // CSV property stream: one datagram per step with every animated property,
     // so nothing has to be polled (C106). JSBSim writes the sim time first, then
     // the `<property>` children in document order.
@@ -1049,6 +1151,62 @@ fn with_inputs_and_outputs(xml: &str, cfg: &Config) -> String {
         Some(at) => format!("{}{}{}", &xml[..at], elements, &xml[at..]),
         None => xml.to_string(),
     }
+}
+
+/// The model's own `<output>` blocks, removed.
+///
+/// They are **logging** directives: an aircraft lists the properties it wants in
+/// JSBSim's own CSV/log, and on the G91 that list contains the PHI instrument
+/// properties (`systems/gauges/PHI/…`) which only FlightGear's Nasal creates,
+/// plus a malformed path (`route[`). A stand-alone JSBSim resolves them while
+/// *loading* the model and aborts — before any `--property` seed can help. The
+/// renderer writes its own outputs ([`with_inputs_and_outputs`]), so the copies
+/// are dropped from the cache model; the aircraft file is never touched.
+///
+/// Returns the XML and how many elements were removed.
+fn without_outputs(xml: &str) -> (String, usize) {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut dropped = 0;
+    let mut in_comment = false;
+    while !rest.is_empty() {
+        let next = rest.find(['<', '-']).unwrap_or(rest.len());
+        if next == rest.len() {
+            out.push_str(rest);
+            break;
+        }
+        let tail = &rest[next..];
+        let skip = if tail.starts_with("<!--") {
+            in_comment = true;
+            4
+        } else if tail.starts_with("-->") {
+            in_comment = false;
+            3
+        } else if !in_comment && (tail.starts_with("<output>") || tail.starts_with("<output ")) {
+            // `<output .../>` ends at its first `>`; `<output …>…</output>` at
+            // the closing tag (or the end of the document, which JSBSim would
+            // reject anyway).
+            let close = tail.find('>').unwrap_or(tail.len() - 1);
+            let self_closing = close > 0 && tail[..close].ends_with('/');
+            let end = if self_closing {
+                close + 1
+            } else {
+                tail[close..]
+                    .find("</output>")
+                    .map(|at| close + at + "</output>".len())
+                    .unwrap_or(tail.len())
+            };
+            out.push_str(&rest[..next]);
+            rest = &rest[next + end..];
+            dropped += 1;
+            continue;
+        } else {
+            next + tail.chars().next().map_or(1, char::len_utf8)
+        };
+        out.push_str(&rest[..skip]);
+        rest = &rest[skip..];
+    }
+    (out, dropped)
 }
 
 /// Initial conditions in JSBSim's `<initialize version="2.0">` format.
@@ -1881,7 +2039,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            missing_property(&log).as_deref(),
+            missing_properties(&log).pop().as_deref(),
             Some("/controls/gear/brake-left")
         );
         std::fs::write(
@@ -1890,7 +2048,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            missing_property(&log).as_deref(),
+            missing_properties(&log).pop().as_deref(),
             Some("/sim/fdm-initialized")
         );
         // A root property (no slash): FG's `<sim-time-sec>` alias, which the
@@ -1900,9 +2058,23 @@ mod tests {
             "FGPropertyManager::GetNode() No node found for sim-time-sec\n",
         )
         .unwrap();
-        assert_eq!(missing_property(&log).as_deref(), Some("sim-time-sec"));
+        assert_eq!(
+            missing_properties(&log).pop().as_deref(),
+            Some("sim-time-sec")
+        );
+        // A relative name from an aircraft's `Systems/*.xml`: the model means
+        // `/systems/…`, and seeding it without the leading slash was ignored.
+        std::fs::write(
+            &log,
+            "FGPropertyManager::GetNode() No node found for systems/gauges/PHI/program/route-from-text\n",
+        )
+        .unwrap();
+        assert_eq!(
+            missing_properties(&log).pop().as_deref(),
+            Some("/systems/gauges/PHI/program/route-from-text")
+        );
         std::fs::write(&log, "everything fine\n").unwrap();
-        assert_eq!(missing_property(&log), None);
+        assert!(missing_properties(&log).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1957,5 +2129,69 @@ mod tests {
             "<fdm_config></fdm_config>"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two copies of the same FDM XML (same name, size and mtime) must not
+    /// share the "cannot run on its own" note: the `-backup` copy was the one
+    /// that was tried, the current one has never been.
+    #[test]
+    fn the_unrunnable_note_is_per_model_path() {
+        let dir = temp_dir("unrunnable");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let write_copy = |sub: &str| {
+            let path = dir.join(sub).join("G91-R1B-JSBSim.xml");
+            std::fs::write(&path, "<fdm_config></fdm_config>").unwrap();
+            path
+        };
+        let mut cfg = Config {
+            binary: PathBuf::from("/bin/true"),
+            fgdata: dir.clone(),
+            aircraft_dir: dir.join("a"),
+            aircraft_name: "G91-R1B".into(),
+            model_xml: write_copy("a"),
+            initial: Initial::parked(47.0, 11.0, 500.0, 80.0),
+            seed: Vec::new(),
+            fdm_port: 6610,
+            ctrl_port: 6611,
+            rate_hz: 128,
+            integration_hz: 256,
+            stream_port: 5513,
+            stream_paths: Vec::new(),
+            streams: Vec::new(),
+        };
+        save_unrunnable(&cfg, "properties only FlightGear creates");
+        assert!(read_unrunnable(&cfg).is_some());
+        // Same bytes and the same stamp, different folder: never tried.
+        cfg.model_xml = write_copy("b");
+        assert_eq!(read_unrunnable(&cfg), None);
+        let _ = std::fs::remove_file(unrunnable_path(&cfg));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The aircraft's `<output>` blocks are logging lists with FG-only
+    /// properties (the G91's PHI instruments) and JSBSim aborts on them while
+    /// loading the model: they must go, while `<input>`/`<property>` and the
+    /// text inside comments stay.
+    #[test]
+    fn the_aircraft_output_blocks_are_dropped_from_the_copy() {
+        let xml = r#"<fdm_config>
+  <!-- <output type="TEXT">inside a comment</output> -->
+  <input type="SOCKET" port="5511"/>
+  <output type="TEXT">
+        <property>systems/gauges/PHI/program/route-from-text</property>
+  </output>
+  <output type="CSV" file="x.csv"/>
+</fdm_config>
+"#;
+        let (out, dropped) = without_outputs(xml);
+        assert_eq!(dropped, 2, "{out}");
+        // Only the one inside the comment survives.
+        assert_eq!(out.matches("<output").count(), 1, "{out}");
+        assert!(!out.contains("route-from-text"));
+        assert!(!out.contains("x.csv"));
+        assert!(out.contains("<input type=\"SOCKET\" port=\"5511\"/>"));
+        assert!(out.contains("inside a comment"));
+        assert!(out.trim_end().ends_with("</fdm_config>"));
     }
 }

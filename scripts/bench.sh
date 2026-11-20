@@ -6,15 +6,14 @@
 # Variabili:
 #   C172=...    modello AC3D (default: c172-common.ac di fgdata)
 #   LOWI=...    tile BTG (default: TerraSync e010n40/e011n47/LOWI.btg.gz)
-#   DECODE=...  decode_binobj (default: ../build/simgear/simgear/io/decode_binobj)
+#   DECODE=...  decode_binobj (see scripts/env.sh)
 #   FRAMES/W/H  default 300 / 1663 / 1274
 set -euo pipefail
 
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-FG_ROOT=${FG_ROOT:-$HERE/../install/flightgear/fgdata}
+# shellcheck source=scripts/env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 C172=${C172:-$FG_ROOT/Aircraft/c172p/Models/c172-common.ac}
 LOWI=${LOWI:-$HOME/.fgfs/TerraSync/Terrain/e010n40/e011n47/LOWI.btg.gz}
-DECODE=${DECODE:-$HERE/../build/simgear/simgear/io/decode_binobj}
 FRAMES=${1:-${FRAMES:-300}}
 W=${2:-${W:-1663}}
 H=${3:-${H:-1274}}

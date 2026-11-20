@@ -1,8 +1,8 @@
-# renderer/ — FlightGear 2026 renderer (Rust)
+# fgfs-neo — FlightGear 2026 renderer (Rust)
 
-Nuovo renderer per il progetto **FGFS new/**, sviluppato in parallelo al
-simulatore FlightGear/OSG esistente. La direzione è quella descritta in
-[`docs/renderer-2026.md`](../docs/renderer-2026.md): **sim core di FG + renderer
+Nuovo renderer per FlightGear, sviluppato in parallelo al simulatore
+FlightGear/OSG esistente. La direzione è quella descritta in
+[`docs/renderer-2026.md`](docs/renderer-2026.md): **sim core di FG + renderer
 Rust** (wgpu), con l'obiettivo di arrivare a un prodotto 2026 costruito con
 l'AI, riusando il meglio di FG (JSBSim, Nasal, dati, algoritmi, shader).
 
@@ -12,6 +12,39 @@ offscreen e deterministiche:
 
 - AC3D (aerei) → scena → wgpu → PNG;
 - BTG (scenery) → `decode_binobj` → OBJ → scena → wgpu → PNG.
+
+## Repository e dati esterni
+
+Questo repository è **solo** il workspace Rust: sorgenti, shader, docs, script,
+asset di test (`assets/`) e riferimenti (`assets/reference/`). Non contiene il
+simulatore FG, `fgdata`, i modelli degli aerei né i binari di SimGear/OSG: sono
+input esterni. Il checkout può stare ovunque (`~/fgfs-neo` nella configurazione
+di riferimento); l'albero FlightGear è `~/fgfs/new` — sorgenti, `build/`,
+`install/` — oppure un clone ufficiale. Nulla di FG viene modificato: si legge e
+si esegue soltanto.
+
+Percorsi risolti a **run time** (`fg_sim::paths` nel codice, `scripts/env.sh` per
+gli script), sempre sovrascrivibili da ambiente:
+
+| variabile | default | cosa |
+|---|---|---|
+| `FG_PREFIX` | `~/fgfs/new/install/flightgear` | dove sta FG (`…/install/flightgear`) |
+| `FG_ROOT` | `<prefix>/fgdata` | albero dati FG |
+| `FG_TREE` | `<prefix>/../..` → `~/fgfs/new` | albero di lavoro FG: sorgenti, `run_fgfs.sh`, `test/` |
+| `JSBSIM` | `<prefix>/bin/JSBSim` | il binario JSBSim (**C++**, quello del build FG) |
+| `DECODE` | `<FG_TREE>/build/simgear/simgear/io/decode_binobj` | tile WS2 → OBJ |
+| `SIMGEAR_DIR` | `<FG_TREE>/simgear` | sorgenti SimGear (oracolo Nasal) |
+| `AIRCRAFT_ROOT` | `~/fgfs-airplane` | modelli degli aerei in uso |
+
+Nessun percorso è compilato dentro i binari: spostare il checkout o l'albero FG
+non richiede ricompilare (`--jsbsim`, `--fgdata`, `--aircraft-root` restano le
+scorciatoie per un caso singolo).
+
+Il log di lavoro del periodo OSG (`CHANGES.md`) e gli script A/B che guidano
+FlightGear (`test/abshot.sh`) vivono **fuori** da questo repository, nell'albero
+`FG_TREE`: i riferimenti `../docs/CHANGES.md` e `../test/abshot.sh` sono lì.
+
+Licenza: GPL-2.0-or-later (vedi `LICENSE`), la stessa di FlightGear.
 
 ## Cosa fa oggi
 
@@ -25,7 +58,7 @@ cargo run --release -- \
 
 # C172 stock, con texture reali
 cargo run --release -- \
-  --ac ../install/flightgear/fgdata/Aircraft/c172p/Models/c172-common.ac \
+  --ac "$FG_ROOT/Aircraft/c172p/Models/c172-common.ac" \
   --out /tmp/c172.png --width 1280 --height 800
 
 # terreno: tile BTG -> OBJ (decode_binobj) -> PNG
@@ -449,7 +482,7 @@ Without an engine the position has no source and the log says so
 
 Prerequisiti: Linux con Vulkan funzionante (`vulkaninfo --summary`), Rust
 (`~/.cargo/bin` nel PATH). Per il terreno serve una tile TerraSync e
-`decode_binobj` compilato (`../build/simgear/simgear/io/decode_binobj`).
+`decode_binobj` compilato (vedi `scripts/env.sh`: `DECODE`, `FG_ROOT`).
 
 ### 0. Big-world precision (after any camera/transform change)
 
@@ -475,7 +508,7 @@ Atteso: `test result: ok` (5 test), `smoke: ok ... (640x400, ... byte)`.
 
 ```bash
 # C172 stock: texture reali, 47.779 triangoli
-./target/release/fgviewer --ac ../install/flightgear/fgdata/Aircraft/c172p/Models/c172-common.ac   --out /tmp/c172.png --width 1280 --height 800
+./target/release/fgviewer --ac "$FG_ROOT/Aircraft/c172p/Models/c172-common.ac" --out /tmp/c172.png --width 1280 --height 800
 xdg-open /tmp/c172.png
 
 # G91 coda: geometria (texture 16x16 nera = placeholder livery Canvas)
@@ -751,4 +784,4 @@ cargo test --workspace
 3. G91 completo (XML + animazioni statiche) e liveries;
 4. HUD profiler CPU/GPU per pass e confronto screenshot con FG HDR.
 
-Vedi [`docs/renderer-2026.md`](../docs/renderer-2026.md) per il piano completo.
+Vedi [`docs/renderer-2026.md`](docs/renderer-2026.md) per il piano completo.

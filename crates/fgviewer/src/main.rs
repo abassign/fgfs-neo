@@ -46,8 +46,8 @@ struct Args {
     #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
     obj: Vec<PathBuf>,
 
-    /// FG data root, to resolve terrain materials/textures (default: FG_ROOT
-    /// or ../install/flightgear/fgdata).
+    /// FG data root, to resolve terrain materials/textures (default: `FG_ROOT`,
+    /// then the FlightGear install next to the checkout).
     #[arg(long, value_name = "DIR")]
     fgdata: Option<PathBuf>,
 
@@ -65,7 +65,7 @@ struct Args {
     ws_path: String,
 
     /// Fly with a stand-alone **JSBSim** process instead of FlightGear
-    /// (`--jsbsim` alone uses ../install/flightgear/bin/JSBSim).
+    /// (`--jsbsim` alone uses the FlightGear install's `bin/JSBSim`).
     #[arg(long, value_name = "BIN", num_args = 0..=1, default_missing_value = "")]
     jsbsim: Option<String>,
 
@@ -359,14 +359,9 @@ fn main() -> anyhow::Result<()> {
     let t0 = Instant::now();
 
     // 1. terrain first: it carries the ECEF origin used for placement.
-    let fgdata = args
-        .fgdata
-        .clone()
-        .or_else(|| std::env::var_os("FG_ROOT").map(PathBuf::from))
-        .or_else(|| {
-            let candidate = PathBuf::from("../install/flightgear/fgdata");
-            candidate.is_dir().then_some(candidate)
-        });
+    // The data tree is not part of this repository: resolved at run time
+    // (`FG_ROOT`, then the install prefixes next to the checkout).
+    let fgdata = args.fgdata.clone().or_else(fg_sim::paths::fgdata);
     // The tile origin decides which FG material region applies; peek at it
     // before loading the material library.
     let tile_origin = args
@@ -2826,6 +2821,42 @@ fn seed_properties(
         }
         values.insert(path, number);
     }
+    // JSBSim's own root **is** the subtree FG exposes as `/fdm/jsbsim`
+    // (`fg_props::Tree` mirrors one tree under both names). A stand-alone JSBSim
+    // has no FG side, so the properties the aircraft's Nasal writes there —
+    // `/systems/gauges/PHI/…`, the PHI instrument — must be handed back at
+    // their JSBSim path: the model's own `<script>` aborts on the first `<set>`
+    // of a node that does not exist, and one-round-per-property learning took
+    // hundreds of JSBSim launches before giving up (`MAX_SEED_ATTEMPTS`).
+    const MIRROR: &str = "/fdm/jsbsim";
+    for (path, value) in tree.flatten() {
+        let Some(rel) = path.strip_prefix(MIRROR).filter(|rel| !rel.is_empty()) else {
+            continue;
+        };
+        // The model computes these from its initial conditions; a stale value
+        // from the renderer's tree would fight it (C121).
+        if rel.starts_with("/simulation") {
+            continue;
+        }
+        let number = match value {
+            fg_props::PropValue::Bool(b) => f64::from(b),
+            fg_props::PropValue::Int(i) => i as f64,
+            fg_props::PropValue::Float(f) => f,
+            // A text node cannot be created through `--property` (it takes a
+            // number): existence is what the model needs, the value is ours.
+            fg_props::PropValue::String(_) => 0.0,
+        };
+        if !number.is_finite() {
+            continue;
+        }
+        if let Some(default) = declared.get(&path)
+            && (default - number).abs() < 1e-12
+        {
+            continue;
+        }
+        values.insert(rel.to_string(), number);
+    }
+
     // `/sim` is JSBSim-internal for some models (position, propulsion): keep
     // only the flags above from it, never the whole subtree.
     let mut out: Vec<(String, f64)> = values.into_iter().collect();
@@ -2882,9 +2913,17 @@ fn nasal_fdm_reads(aircraft_dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-/// JSBSim binary shipped by this project's FlightGear build.
-fn default_jsbsim_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../install/flightgear/bin/JSBSim")
+/// JSBSim binary shipped by FlightGear (`<install prefix>/bin/JSBSim`).
+///
+/// Resolved at run time ([`fg_sim::paths`]): the checkout moves, and a
+/// compile-time path would resolve `..` through a symlinked root.
+fn default_jsbsim_binary() -> anyhow::Result<PathBuf> {
+    fg_sim::paths::jsbsim_binary().ok_or_else(|| {
+        anyhow::anyhow!(
+            "JSBSim non trovato: passa --jsbsim=/percorso/JSBSim \
+             (o imposta JSBSIM/FG_ROOT; cercato in <prefix>/bin/JSBSim)"
+        )
+    })
 }
 
 /// Build the FDM configuration from the CLI and the aircraft on disk.
@@ -2901,7 +2940,7 @@ fn jsbsim_config(
     streams: Option<Vec<fg_sim::rates::StreamSpec>>,
 ) -> anyhow::Result<fg_sim::jsbsim::Config> {
     let binary = if binary.is_empty() {
-        default_jsbsim_binary()
+        default_jsbsim_binary()?
     } else {
         PathBuf::from(binary)
     };
@@ -2935,10 +2974,8 @@ fn jsbsim_config(
     let fgdata = args
         .fgdata
         .clone()
-        .or_else(|| std::env::var_os("FG_ROOT").map(PathBuf::from))
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../install/flightgear/fgdata")
-        });
+        .or_else(fg_sim::paths::fgdata)
+        .ok_or_else(|| anyhow::anyhow!("fgdata non trovata (usa --fgdata o FG_ROOT)"))?;
     // FG-side state the model's systems read (`/orientation/heading-deg`,
     // `/position/…`): seeded with the same values as the initial conditions,
     // otherwise they keep FlightGear's idea of "nowhere" (C73).

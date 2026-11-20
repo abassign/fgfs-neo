@@ -3263,13 +3263,14 @@ fn hex(byte: u8) -> Option<u8> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let renderer = here
-        .parent()
-        .and_then(|crates| crates.parent())
-        .context("cartella renderer")?
-        .to_path_buf();
-    let root = renderer.parent().context("cartella new/")?.to_path_buf();
+    // Both roots are external to each other and to the binary's build path:
+    // the repository (this workspace) and the FlightGear tree (`new/`) are
+    // resolved at run time, never from `CARGO_MANIFEST_DIR`.
+    let renderer = fg_sim::paths::repo_root()
+        .context("cartella del repository non trovata (Cargo.toml + crates/)")?;
+    let root = fg_sim::paths::fg_tree().context(
+        "albero FlightGear non trovato: imposta FG_TREE (o FG_PREFIX) sulla cartella new/",
+    )?;
 
     let memory_path = memory_path();
     let memory = read_memory(&memory_path).unwrap_or_default();
@@ -3282,8 +3283,9 @@ fn main() -> Result<()> {
     let (models, variants) = (catalog.catalog.aircraft.len(), catalog.variants());
     let shared = Arc::new(Shared {
         fgviewer: renderer.join("target/release/fgviewer"),
-        decode: root.join("build/simgear/simgear/io/decode_binobj"),
-        fgdata: root.join("install/flightgear/fgdata"),
+        decode: fg_sim::paths::decode_binobj()
+            .unwrap_or_else(|| root.join("build/simgear/simgear/io/decode_binobj")),
+        fgdata: fg_sim::paths::fgdata().unwrap_or_else(|| root.join("install/flightgear/fgdata")),
         terrain_root: home().join(".fgfs/TerraSync"),
         aircraft: Mutex::new(catalog),
         root,

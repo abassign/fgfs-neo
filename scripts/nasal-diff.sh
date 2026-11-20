@@ -15,12 +15,13 @@
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 ORACLE=${ORACLE:-/tmp/nasal-oracle/nasal-bin}
 BUILD=${BUILD:-0}
 
 if [[ $BUILD == 1 || ! -x $ORACLE ]]; then
-  S="$HERE/../simgear/simgear/nasal"
+  S="$SIMGEAR_DIR/simgear/nasal"
   [[ -d $S ]] || { echo "sorgenti Nasal non trovati: $S" >&2; exit 1; }
   mkdir -p "$(dirname "$ORACLE")"
   echo "compilo l'oracolo C da $S ..."
@@ -29,7 +30,7 @@ if [[ $BUILD == 1 || ! -x $ORACLE ]]; then
     "$S/lib.c" "$S/string.c" "$S/hash.c" "$S/vector.c" "$S/gc.c" "$S/misc.c" \
     "$S/mathlib.c" "$S/bitslib.c" "$S/utf8lib.c" "$S/iolib.c" "$S/unixlib.c" \
     "$S/threadlib.c" "$S/thread-posix.c" \
-    -I"$S" -I"$HERE/../simgear" -lpthread -lm || exit 1
+    -I"$S" -I"$SIMGEAR_DIR" -lpthread -lm || exit 1
 fi
 
 export PATH="$HOME/.cargo/bin:$PATH"

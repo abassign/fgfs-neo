@@ -1,4 +1,4 @@
-# Regole per lo sviluppo AI-assisted di `renderer/`
+# Regole per lo sviluppo AI-assisted di `fgfs-neo`
 
 Questo è il nuovo ambiente Rust del progetto. Le regole valgono per ogni
 agente/persona che tocca il codice.
@@ -16,7 +16,7 @@ Renderer 2026 per FGFS, **ibrido**: il simulatore (JSBSim, Nasal, property
 tree, meteo, navdata) resta FG; il rendering è un processo Rust con wgpu.
 Obiettivi: ≥120 fps a 1440p su 7900 XTX, CPU/GPU frame <8 ms, streaming,
 mondo double-precision, pipeline GPU-driven. Riferimento:
-`../docs/renderer-2026.md`.
+`docs/renderer-2026.md`.
 
 
 ## Principio: riprodurre il motore, non l'aereo
@@ -74,7 +74,7 @@ Conseguenze pratiche, obbligatorie:
 ## Workflow AI
 
 1. Leggi `README.md`, `docs/adr/` e il punto F corrente di
-   `../docs/renderer-2026.md`.
+   `docs/renderer-2026.md`.
 2. Scrivi prima il criterio di accettazione (test, screenshot, numero).
 3. Implementa la modifica più piccola che lo soddisfa.
 4. `cargo fmt`, `clippy`, `test`, `scripts/smoke.sh`.

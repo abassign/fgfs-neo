@@ -1,5 +1,6 @@
 /target
 /assets/cache
+/assets/debug
 *.png
 !assets/reference/**/*.png
 __pycache__/

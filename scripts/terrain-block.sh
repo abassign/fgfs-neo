@@ -28,7 +28,8 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-DECODE=${DECODE:-$HERE/../build/simgear/simgear/io/decode_binobj}
+# shellcheck source=scripts/env.sh
+source "$HERE/scripts/env.sh"
 TILE=${1:?uso: $0 <tile.btg.gz> [out.png] [width] [height]}
 OUT=${2:-/tmp/fgviewer-block.png}
 W=${3:-1280}

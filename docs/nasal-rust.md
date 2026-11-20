@@ -131,7 +131,7 @@ del canopy si chiude.
 ```bash
 # regia Nasal attiva (default), senza FlightGear
 ./target/release/fgviewer --obj /tmp/fgviewer-test-lowi.obj --aircraft .../G91-R1B.xml \
-  --aircraft-root .../G91-R1B_HD --fgdata ../install/flightgear/fgdata \
+  --aircraft-root .../G91-R1B_HD --fgdata "${FG_ROOT:-../install/flightgear/fgdata}" \
   --at 47.2588,11.3309,640,80 --focus 47.2588,11.3309,640 --distance-m 7 \
   --yaw 300 --pitch=-35 --out /tmp/g91.png --width 1600
 

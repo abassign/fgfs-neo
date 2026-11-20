@@ -10,7 +10,7 @@
 #   G91_DIR   cartella aereo (default ~/fgfs-airplane/G91-R1B_HD)
 #   G91_XML   modello XML (default $G91_DIR/Models/G91-R1B.xml)
 #   LOWI      tile BTG (default TerraSync e010n40/e011n47/LOWI.btg.gz)
-#   DECODE    decode_binobj (default ../build/simgear/simgear/io/decode_binobj)
+#   DECODE    decode_binobj (see scripts/env.sh)
 #   OUT       PNG (default /tmp/g91-lowi.png)
 #   LAT LON ALT HDG   posizione/heading dell'aereo (default soglia LOWI 08)
 #   W H       risoluzione (default 1663x1274)
@@ -34,7 +34,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 G91_DIR=${G91_DIR:-$HOME/fgfs-airplane/G91-R1B_HD}
 G91_XML=${G91_XML:-$G91_DIR/Models/G91-R1B.xml}
 LOWI=${LOWI:-$HOME/.fgfs/TerraSync/Terrain/e010n40/e011n47/LOWI.btg.gz}
-DECODE=${DECODE:-$HERE/../build/simgear/simgear/io/decode_binobj}
+# shellcheck source=scripts/env.sh
+source "$HERE/scripts/env.sh"
 OUT=${OUT:-/tmp/g91-lowi.png}
 MODE=${MODE:-xml}
 

@@ -2,8 +2,8 @@
 # Smoke test F0: renderizza il C172 stock e verifica che il PNG sia valido.
 set -euo pipefail
 
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-FG_ROOT=${FG_ROOT:-$HERE/../install/flightgear/fgdata}
+# shellcheck source=scripts/env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 AC=${AC:-$FG_ROOT/Aircraft/c172p/Models/c172-common.ac}
 OUT=${OUT:-/tmp/fgviewer-smoke.png}
 

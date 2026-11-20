@@ -10,6 +10,8 @@
 # ---------------------------------------------------------------------------
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/env.sh
+source "$HERE/scripts/env.sh"
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$HERE"
 cargo build --release -p fg-nasal >/dev/null || exit 1
@@ -17,7 +19,7 @@ BIN=./target/release/nasal-rs
 
 dirs=("$@")
 if [[ ${#dirs[@]} -eq 0 ]]; then
-  dirs=("$HOME/fgfs-airplane" "$HERE/../install/flightgear/fgdata/Nasal")
+  dirs=("$AIRCRAFT_ROOT" "$FG_ROOT/Nasal")
 fi
 
 ok=0
