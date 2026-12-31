@@ -239,7 +239,6 @@ cargo run --release -- \
 # una valle intera: 3x3 tile attorno a quello indicato (+ il tile aeroporto).
 # `--obj` è ripetibile: ognuno porta la sua origine `# gbs` (C156).
 ./scripts/terrain-block.sh ~/.fgfs/TerraSync/Terrain/e010n40/e011n47/3138129.btg.gz
-```
 
 # il mondo dallo scenario di FlightGear: STG + BTG nativi e, se presente, il
 # fotoscenario satellitare (`Orthophotos/<bucket>.dds`). Senza `--scenery` e
@@ -272,6 +271,8 @@ cargo run --release -- \
 ./target/release/fgviewer --aircraft ... --scenery $HOME/fgfs-scenery/photoscenery \
   --scenery $HOME/.fgfs/TerraSync --scenery-radius 1 --at 47.2588,11.3310,584.5,80 --window
 ```
+
+```text
 scene: 26 mesh, 143337 vertici, 47779 triangoli, 26 materiali (26.1 ms)
 adapter: AMD Radeon RX 7900 XTX (RADV NAVI31) backend=Vulkan
 upload: 26 mesh, 47779 triangoli (121.4 ms)
