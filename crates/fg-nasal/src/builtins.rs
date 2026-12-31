@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use crate::interp::{Error, Interp, Result, equal};
 use crate::num;
-use crate::value::{Frame, Key, Str, Value};
+use crate::value::{Env, Frame, Key, Str, Value};
 
 /// Nomi delle funzioni native, per `typeof`/`isfunc` e per l'installazione.
 pub const NAMES: &[&str] = &[
@@ -83,7 +83,13 @@ fn arg(args: &[Value], i: usize) -> Value {
 }
 
 /// `ARGERR()` di lib.c.
-pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<Value> {
+pub fn call(
+    it: &mut Interp,
+    name: &str,
+    me: &Value,
+    args: &[Value],
+    caller_env: &Env,
+) -> Result<Value> {
     let _ = me;
     match name {
         "print" => {
@@ -665,7 +671,7 @@ pub fn call(it: &mut Interp, name: &str, me: &Value, args: &[Value]) -> Result<V
         }
         // Non è una funzione della libreria standard: la fornisce l'app
         // (`setprop`, `getprop`, `io.include`, `Timer.start`, …).
-        other => it.call_app(other, me, args),
+        other => it.call_app(other, me, args, caller_env),
     }
 }
 

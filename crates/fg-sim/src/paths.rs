@@ -74,6 +74,53 @@ pub fn fg_tree() -> Option<PathBuf> {
     guess.is_dir().then(|| canonical(guess))
 }
 
+/// FlightGear scenery roots, in load order (earlier wins for a tile/orthophoto).
+///
+/// `FG_SCENERY` (colon-separated, FG's own `--fg-scenery` env) when set;
+/// otherwise the folders this project uses: `~/fgfs-scenery/photoscenery`
+/// (the satellite orthophotos), `~/.fgfs/TerraSync` (terrain STG/BTG),
+/// `~/fgfs-scenery` (a parent the loader expands) and `$FG_ROOT/Scenery`.
+/// Only existing directories are returned; an empty list means the world has
+/// to be given explicitly with `--scenery`.
+pub fn scenery_roots() -> Vec<PathBuf> {
+    if let Ok(list) = std::env::var("FG_SCENERY") {
+        let out: Vec<PathBuf> = list
+            .split(':')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if let Some(rest) = s.strip_prefix("~/")
+                    && let Some(home) = home()
+                {
+                    return home.join(rest);
+                }
+                PathBuf::from(s)
+            })
+            .collect();
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() {
+            let p = canonical(&p);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    };
+    if let Some(home) = home() {
+        push(home.join("fgfs-scenery/photoscenery"));
+        push(home.join(".fgfs/TerraSync"));
+        push(home.join("fgfs-scenery"));
+    }
+    if let Some(root) = fgdata() {
+        push(root.join("Scenery"));
+    }
+    out
+}
+
 /// This repository's root (the Cargo workspace), guessed from the running
 /// executable (`<repo>/target/release/fgviewer`), then from the manifest
 /// directory, then from the current directory.

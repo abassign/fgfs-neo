@@ -592,7 +592,7 @@ impl FgNasalHost {
     }
 
     /// `addChild(name, min_index, append)`.
-    fn add_child(&mut self, node: u32, name: &str, min_index: i64, append: bool) -> u32 {
+    pub(super) fn add_child(&mut self, node: u32, name: &str, min_index: i64, append: bool) -> u32 {
         let kids = self.tree.children(node, Some(name));
         let next = if append {
             kids.iter()

@@ -46,6 +46,164 @@ FlightGear (`test/abshot.sh`) vivono **fuori** da questo repository, nell'albero
 
 Licenza: GPL-2.0-or-later (vedi `LICENSE`), la stessa di FlightGear.
 
+## Docker (Windows, macOS, Linux)
+
+There is a container image with `fgviewer` and `fg-launcher`: the launcher is a
+local web page, so a tester on Windows or macOS only needs Docker — no Rust
+toolchain, no FlightGear build, nothing installed on the host. Rust itself is
+built **inside** Docker (`rust:1.99.1-bookworm`, kept in sync with
+`rust-toolchain.toml`); there is no `cargo`/`rustup` on the host and the host
+environment is never modified. Everything external (fgdata, aircraft, scenery)
+lives in the host folder `./data` and is downloaded/updated by the bootstrap;
+the AI service (Ollama) is always running but **no model is downloaded** until
+someone asks for one.
+
+### 0. Prerequisites
+
+- **Docker Desktop (Windows/macOS) or Docker Engine + Compose plugin (Linux),
+  installed before this step and kept updated.** The install scripts only use
+  `docker` and `docker compose`; they assume Docker is already installed and
+  running (update it from Docker Desktop, or with your package manager on
+  Linux). The image itself is Linux (`debian:bookworm-slim`) and works the same
+  on Windows through Docker Desktop + WSL2.
+- **Rust/compiler**: not required on the host (handled inside the Docker build).
+- **AI service model (only if you pull one)**: a compact vision model needs a
+  **GPU with at least 8 GB of VRAM** (recommended `qwen3-vl:4b`, ~3.3 GB, or
+  `qwen2.5vl:3b`, ~3.2 GB). By default no model is downloaded and Ollama stays
+  idle, so the stack starts fast even on a machine without a GPU. GPU
+  acceleration for Ollama needs NVIDIA + Docker Desktop WSL2 GPU support on
+  Windows, or NVIDIA Container Toolkit on Linux; **macOS Docker Desktop does
+  not expose a GPU to Linux containers** (the model would run on CPU, slower).
+- **Disk**: about 2.5 GB free for a minimal install (image + fgdata ~1.4 GB +
+  c172p ~0.5 GB + LOWI scenery ~0.1 GB); add ~3.4 GB when you pull an AI model.
+- **RAM**: 8 GB minimum, 16 GB recommended.
+
+### 1. Install Docker
+
+| system | what to install | link |
+|---|---|---|
+| **Windows** | Docker Desktop for Windows (requires WSL2) | <https://www.docker.com/products/docker-desktop/> |
+| Windows | install guide / requirements | <https://docs.docker.com/desktop/setup/install/windows-install/> |
+| Windows | WSL2 (only if Docker Desktop asks for it) | <https://learn.microsoft.com/windows/wsl/install> |
+| Windows | GPU in containers (WSL2, NVIDIA driver) | <https://docs.docker.com/desktop/features/gpu/> |
+| **macOS** | Docker Desktop for Mac (Apple Silicon or Intel) | <https://docs.docker.com/desktop/setup/install/mac-install/> |
+| macOS | download page | <https://www.docker.com/products/docker-desktop/> |
+| **Linux** | Docker Engine | <https://docs.docker.com/engine/install/> |
+| Linux | Compose plugin | <https://docs.docker.com/compose/install/linux/> |
+| Linux | NVIDIA Container Toolkit (for the AI model) | <https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html> |
+
+The renderer image ships Mesa's software Vulkan driver (lavapipe), so it renders
+everywhere with no GPU; for hardware rendering in the container see
+<https://docs.docker.com/desktop/features/gpu/> (on Linux add `/dev/dri` and
+the `render` group). No window is shown inside the container: the launcher
+renders offscreen and shows the PNG in the page.
+
+For the AI service the install scripts add `docker-compose.gpu.yml` (Ollama with
+`gpus: all`) automatically when an NVIDIA GPU with at least 8 GB of VRAM is
+detected and a model is being pulled; otherwise the model runs on CPU. Force it
+with `--gpu` / `--no-gpu` (or `-Gpu` / `-NoGpu` on Windows).
+
+### 2. Install from GitHub (one command)
+
+Linux / macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/abassign/fgfs-neo/main/scripts/install.sh | bash
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/abassign/fgfs-neo/main/scripts/install.ps1 | iex
+```
+
+From a checkout (`git clone https://github.com/abassign/fgfs-neo.git`):
+
+```bash
+./scripts/install.sh                 # Linux / macOS
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1   # Windows
+```
+
+The command gets the repository, builds the image, runs the bootstrap
+container and starts the stack. The bootstrap downloads into `./data`:
+
+1. **fgdata** — FlightGear's data tree, sparse checkout (`Aircraft`, `Airports`,
+   `Huds`, `Input`, `Materials`, `Models`, `Nasal`, `Textures`, `Translations`,
+   `gui`, `Shaders`; ~1.4 GB instead of the full ~9 GB);
+2. **aircraft** — the stock `c172p` from
+   <https://github.com/c172p-team/c172p> into `./data/aircraft/c172p` (more
+   with `AIRCRAFT_REPOS="url1 url2"`);
+3. **scenery** — the LOWI TerraSync bucket (`Terrain/e010n40/e011n47`) from
+   <https://terrasync.b-cdn.net> (other buckets: `TERRASYNC_BUCKETS` or
+   `scripts/fetch-terrascenery.sh`);
+4. **AI service model** — **not downloaded by default**. Ollama (`ai`
+   container) is running, but no model is loaded: it stays as an unused service
+   for the future automatic flight control (autopilot, route planning). Pull a
+   model only when needed:
+   - `./scripts/install.sh --ai` (or `-Ai` on Windows) pulls the recommended
+     compact vision model `qwen3-vl:4b` (~3.3 GB);
+   - `--ai-model NAME` (or `-AiModel NAME`) pulls another model;
+   - after install: `docker compose exec ai ollama pull qwen3-vl:4b`.
+
+   Models are kept in the `ollama` Docker volume, not in the repository.
+
+Only the installation essentials live in the repository (Dockerfile, Compose
+files, scripts, sources, README, LICENSE): `./data` — fgdata, aircraft, scenery,
+and the model (which stays in the `ollama` volume) — is never committed and is
+ignored by git.
+
+Options:
+
+```bash
+./scripts/install.sh --ai                # also pull qwen3-vl:4b (needs >= 8 GB VRAM)
+./scripts/install.sh --ai-model <name>   # pull another Ollama model
+./scripts/install.sh --gpu               # force the Ollama GPU override
+./scripts/install.sh --no-gpu            # run the model on CPU
+./scripts/install.sh --no-data           # build + start only
+./scripts/install.sh --no-pull           # no image updates, build as-is
+./scripts/install.sh --no-start          # stop after the bootstrap
+./scripts/install.sh --dir ~/fgfs-neo    # where to clone the repository
+```
+
+### Updates
+
+Rerun the installer: it updates the repository, refreshes the Ollama image
+(`docker compose pull ai`), rebuilds the workspace image with the current Rust
+base (`docker compose build --pull`, so the Rust toolchain lives and updates
+inside Docker) and runs the bootstrap again, which pulls fgdata/c172p updates
+(`git pull`) and re-checks the LOWI scenery files. The pulled AI models stay in
+the `ollama` volume and are not downloaded again.
+
+```bash
+./scripts/install.sh                     # Linux / macOS
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1   # Windows
+```
+
+### 3. Use it
+
+Open <http://localhost:8040/>, choose an aircraft (`c172p` is in `./data/aircraft`), a
+preset (LOWI 08/26/apron), then **Avvia renderer**: without a window the render
+writes a PNG and the launcher shows it in the page. The *Property* tab and the
+aircraft menus/dialogs work as on the host.
+
+```bash
+docker compose logs -f fgfs-neo          # launcher/renders log
+docker compose logs -f ai                # Ollama log
+docker compose run --rm fgfs-neo shell   # shell inside the container
+docker compose down                      # stop (./data is kept)
+docker compose up -d --build             # start again / rebuild after an update
+# pull the AI model later (on request):
+docker compose exec ai ollama pull qwen3-vl:4b
+# GPU override (Linux/Windows NVIDIA):
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+```
+
+Known limits of the container: no interactive window (offscreen PNG only), no
+JSBSim binary (flight dynamics off; the log says so and animations stay frozen
+unless overridden from the Property tab — mount a Linux `JSBSim` at
+`/data/fg/bin/JSBSim` and set `JSBSIM` if you need it), no FlightGear/AB
+comparison (`FG=1` requires a host FlightGear install).
+
 ## Documentazione
 
 | documento | contenuto |
@@ -57,6 +215,8 @@ Licenza: GPL-2.0-or-later (vedi `LICENSE`), la stessa di FlightGear.
 | [`docs/nasal-api.md`](docs/nasal-api.md) | **the Nasal API an aircraft expects**: what FG's C++ bindings and fgdata library give, what we implement, what is vendored, what is missing and what each gap costs |
 | [`docs/nasal-rust.md`](docs/nasal-rust.md) · [`docs/interaction.md`](docs/interaction.md) · [`docs/world-precision.md`](docs/world-precision.md) | Nasal, cabina, precisione del mondo |
 | [`docs/renderer-2026.md`](docs/renderer-2026.md) · [`docs/backlog.md`](docs/backlog.md) · [`docs/adr/`](docs/adr/) | il piano di fondo, il lavoro aperto con le misure, le decisioni |
+| [`docs/hud.md`](docs/hud.md) | **l'HUD di FG** (`$FG_ROOT/Huds/*.xml`): come accenderlo, cosa disegna (etichette, import, condizioni, `sprintf`), cosa non è implementato, e perché la quota non si legge dall'altimetro del G91 |
+| [`docs/airport-lights.md`](docs/airport-lights.md) | **luci aeroportuali come oggetti 3D** (C232/C233): dati `apt.dat` (riga 100, PAPI riga 21, eliporti riga 102), layout ICAO, avvicinamenti e lampeggianti, generatore `fg-assets::airport_lights`, tab **[Airport]** con `airport-lights.json` (distanza, 5 stati d'intensità, tabella angoli), verifica `scripts/airport-lights-check.sh` |
 
 ## Cosa fa oggi
 
@@ -81,8 +241,36 @@ cargo run --release -- \
 ./scripts/terrain-block.sh ~/.fgfs/TerraSync/Terrain/e010n40/e011n47/3138129.btg.gz
 ```
 
-Output tipico (7900 XTX, Vulkan RADV):
+# il mondo dallo scenario di FlightGear: STG + BTG nativi e, se presente, il
+# fotoscenario satellitare (`Orthophotos/<bucket>.dds`). Senza `--scenery` e
+# senza `--obj` le radici si trovano da sole: `~/fgfs-scenery/photoscenery`,
+# `~/.fgfs/TerraSync`, `~/fgfs-scenery`, `$FG_ROOT/Scenery` (o `FG_SCENERY`).
+./target/release/fgviewer \
+  --aircraft $HOME/fgfs-airplane/G91-R1B_HD/Models/G91-R1B.xml \
+  --aircraft-root $HOME/fgfs-airplane/G91-R1B_HD \
+  --at 47.25883477,11.330976,584.5,80 \
+  --eye 47.255,11.345,900 --look-at 47.2588,11.3309,585 \
+  --out /tmp/world.png --width 1280 --height 800
 
+# cielo: sole, alba/tramonto e luna seguono data/ora e posizione geografica
+# (ephemeris.rs: sole NOAA ~0.01°, luna con elementi orbitali + perturbazioni
+# ~0.3° e fase; alba/tramonto con disco caldo, bagliore sull'orizzonte e luna
+# sagomata dalla fase; la visibilità del meteo attenua e arrossa sole e luna).
+
+# meteo: la foschia segue la visibilità di FG (`/environment/visibility-m`);
+# si può forzare da riga di comando (metri, oppure un METAR come FG)
+./target/release/fgviewer --aircraft ... --at 47.2588,11.3310,584.5,80 \
+  --prop /environment/visibility-m=2000 --out /tmp/fog.png --width 1280 --height 800
+# oppure, come FlightGear: METAR grezzo in /environment/metar/data
+# (tab «Meteo» del launcher: meteo locale manuale o METAR reale NOAA per ICAO;
+#  le modifiche si applicano subito anche a una finestra già in esecuzione,
+#  via canale di controllo del viewer)
+
+# oppure radici esplicite (la prima che ha il tile vince) e `--no-photoscenery`;
+# il fotoscenario (DDS BC1 con mip) copre erba e terreno, mentre piste, piazzali
+# e segnaletica (`pa_*`/`pc_*`/`lf_*`) restano sulle texture FG, nitide da vicino.
+./target/release/fgviewer --aircraft ... --scenery $HOME/fgfs-scenery/photoscenery \
+  --scenery $HOME/.fgfs/TerraSync --scenery-radius 1 --at 47.2588,11.3310,584.5,80 --window
 ```
 scene: 26 mesh, 143337 vertici, 47779 triangoli, 26 materiali (26.1 ms)
 adapter: AMD Radeon RX 7900 XTX (RADV NAVI31) backend=Vulkan
@@ -139,7 +327,7 @@ Dove finiscono i file — la pagina li mostra sotto il log e un clic li copia:
 
 | file | cosa |
 |---|---|
-| `~/.config/fgfs-renderer/launcher-memory.json` | lo stato operativo: ultimo aereo, scena, camera, opzioni (C136) |
+| `~/.config/fgfs-renderer/launcher-memory.json` | lo stato operativo: ultimo aereo, scena, camera, opzioni (C136), `exposure_ev` (C208), `gauge_uv_scale` (C212); `screenshot_dir` per F3 |
 | `assets/cache/last-job.log` | il log dell'ultimo lavoro, con esito e ora UTC (C139) |
 | `assets/cache/last-failure.log` | lo stesso, conservato quando è andata male: è l'artefatto da allegare a una segnalazione |
 | `assets/cache/airplanes.json` | la lista aerei con nomi, varianti e anteprime (C129) |
@@ -170,7 +358,7 @@ Tutto ciò che si sceglie nella pagina vive in
 **`~/.config/fgfs-renderer/launcher-memory.json`**: ultimo aereo (chiave
 `<cartella>/<set>`), scena (preset, coordinate, prua, tile), camera (dimensioni,
 distanza, yaw/pitch, frames, vista), opzioni (carichi, finestra/PNG, live, fisica,
-httpd di FG) e la cartella degli aerei. Lo scrive la pagina a ogni modifica
+httpd di FG, `exposure_ev`) e la cartella degli aerei. Lo scrive la pagina a ogni modifica
 (debounce 400 ms) **e** `/api/run` con i valori realmente usati, così "l'ultimo
 aereo fatto volare" è registrato anche se il lancio è arrivato dall'API. Al
 riavvio il launcher riparte da lì; un file parziale o scritto a mano si carica
@@ -187,6 +375,18 @@ scelta si provano `$FG_AIRCRAFT_ROOT`, quella memorizzata, `~/fgfs-airplane`,
 riga di comando: `--aircraft-root <dir>`. Se nessuna ne ha, la pagina lo dice
 con l'elenco delle cartelle provate (`POST /api/aircraft` rifà la scansione a
 caldo, senza riavviare).
+
+L'**UFO** è un punto di vista libero (non un aereo): si muove come l'UFO di
+FlightGear (controlli smorzati, geodesica WGS84, passo fisso 120 Hz), parte da
+fermo e **non scende mai sotto il terreno**. Si può usare da solo (voce `UFO` in
+lista, oppure `--ufo`) **oppure con un aereo selezionato**, spuntando *vista
+UFO* nella card *Camera e output*: l'aereo si carica normalmente e la vista 0
+parte 12 m dietro e 3 m sopra di esso; la vista 1 è l'orbita esterna attorno
+all'aereo (trascina col tasto destro per girarlo). In modalità combinata i
+comandi dell'UFO sono separati (`/sim/model/ufo/controls/*`) e non pilotano
+l'aereo. Tastiera: W/S avanti/indietro, **R/F o Home/End su/giù**, **A/D
+laterale**, frecce (rollio/beccheggio), Z/X (timone), PageUp/PageDown
+(motore), B (retromarcia).
 
 **Come si riconosce un aereo** (regola di FG, non nostra): una cartella con almeno
 un `*-set.xml`. Ogni `-set.xml` è un **set** (una variante) e i set dello stesso
@@ -463,6 +663,20 @@ it arrived with, which is the first thing to check when a chord "does nothing".
 control code, which is why a plain `"v"` comparison used to miss it) and the same
 arrow chord then leans you around the cockpit — the panning is identical inside
 and outside, only the point of view changes.
+
+**Sensibilità visiva (EV)**: the tone mapper exposes the HDR frame with
+`2^ev` (`/sim/rendering/exposure-ev`, default 0, clamped ±8 EV — a **logarithmic**
+parameter: +1 EV doubles the radiance, −1 halves it). It is live-adjustable from
+the launcher's **Debug** tab and persisted as `options.exposure_ev` in
+`launcher-memory.json`; night ambient follows the sky palette (deep night is
+nearly black except lamps and moonlight).
+
+**F3** saves a PNG of the current frame (scene + HUD) as
+`fgviewer-YYYYMMDD-HHMMSS.png`. The first time it asks for a folder
+(`zenity`/`kdialog`/`yad`) and remembers it as `screenshot_dir` in
+`~/.config/fgfs-renderer/launcher-memory.json`; **Shift+F3** asks for a new
+folder and updates that entry. The path of each saved image is logged and shown
+in the window title.
 
 The camera **stops at the terrain** (C120): orbiting with the mouse (or zooming)
 the eye is lifted along the local vertical as soon as it would go under the
@@ -784,6 +998,26 @@ cargo test --workspace
 ./scripts/smoke.sh          # render C172 + controllo PNG
 ```
 
+### HUD (velocità e quota a schermo)
+
+L'HUD di FlightGear è un overlay 2D descritto dai suoi file
+(`$FG_ROOT/Huds/*.xml`), non una scorciatoia per-aereo: `--enable-hud` alza
+`/sim/hud/visibility[1]` e `/sim/hud/path` sceglie il file (default
+`Huds/default.xml`). Per il decollo serve `Huds/developer.xml`, che ha le
+etichette di velocità, quota, quota AGL e prua:
+
+```bash
+./target/release/fgviewer … --enable-hud --prop /sim/hud/path=Huds/developer.xml
+```
+
+Disegnati: etichette (`<label>`), i nastri `<tape>`/`<gauge>` (KIAS/AMSL/VS di
+`Huds/default.xml`, `Huds/f16.xml`), la scala di beccheggio `<ladder>` e il canale
+d'ingresso di FG (`factor`/`offset`/`min`/`max`/`damp`). Non disegnati, dichiarati
+nel log: `dial`, `turn-bank-indicator`, `runway` e le opzioni della ladder che
+chiedono dati che non calcoliamo (`velocity-vector`, `waypoint-marker`, …). Dettagli, misure, le due
+ambiguità del dato HUD e il motivo per cui l'altimetro del G91 non si muove
+(dato dell'aereo, uguale in FG): `docs/hud.md`.
+
 ## Limiti noti (F0)
 
 - BTG solo via `decode_binobj` → OBJ (niente parser BTG nativo, niente STG/XML);
@@ -803,3 +1037,36 @@ cargo test --workspace
 4. HUD profiler CPU/GPU per pass e confronto screenshot con FG HDR.
 
 Vedi [`docs/renderer-2026.md`](docs/renderer-2026.md) per il piano completo.
+
+### Ordine deciso dal manutentore (2026-11-20)
+
+1. **far decollare il G91** — criterio: `pilot-ass-status-id` a `10.3`/`10.5`,
+   `vcas > 30 kt` entro 20 s da *Take off*. È l'unica cosa aperta che riguarda
+   l'uso dell'aereo; l'ultimo anello è nella dodicesima passata di
+   [`docs/backlog.md`](docs/backlog.md);
+2. **navigatore di rotte in Rust** — **fatto il nucleo** (2026-11-21): il crate
+   `fg-route` porta `FlightPlan` (leghe, XML `<flightplan>` v2, stringa ICAO con
+   `DCT`/airway, sequenziamento), `RoutePath` (course/distanza per lega, quota
+   VNAV dei waypoint dinamici), `AircraftPerformance` (bracket dell'aereo,
+   salita/discesa, CAS→Mach→GS), `/autopilot/route-manager/*` (mirror delle
+   leghe, comandi `@CLEAR`/`@INSERT`, guida `wp[0]`/`wp[1]`/`wp-last`, `ete`) e
+   il database in un crate proprio `fg-navdata` (aeroporti, piste,
+   radioassistenze, waypoint, airways **linearizzate** come fa FG) e la
+   **geometria delle virate** di `RoutePath` (fly-by/fly-over, archi di
+   ingresso/uscita, compensazione, raggio dalla categoria dell'aereo). Restano:
+   il GPS in **modo LEG** (LNAV: corso della lega, waypoint attivo, cono di
+   sorpasso, sequenza) e le leghe dinamiche (`hdgToAlt`). Restano i delegati
+   Nasal (`registerFlightPlanDelegate`, R4: SID/STAR/approccio — servono i file
+   `Procedures/*.xml`, assenti nell'fgdata 2024 installato) e la guida fine del
+   LNAV (cross-track/CDI, OBS, Direct-To). **Collegato** (R5): `fgviewer --flight-plan
+   <file>` carica il piano e pubblica `/autopilot/route-manager/*` (leghe, guida
+   `wp[0]`/`wp[1]`/`wp-last`, `ete`, quota del waypoint attivo) nel volo;`--activate-route`
+   fa quello che fa il pulsante *Activate* del dialogo FG, e il **launcher** ha il
+   pannello *Rotta* (`/api/route`): waypoint, leghe con distanza e quota, attiva,
+   avanti, pulisci;
+3. **Photoscenary** ([`github.com/abassign/Photoscenary`](https://github.com/abassign/Photoscenary)),
+   da convertire in Rust e integrare come modulo: interfaccia mappe **e**
+   fotoscenario del terreno (qualità tipo X-Plane). Oggi non riporta ancora il
+   mondo (montagne, terreno), quindi viene dopo; il contratto va pensato come
+   **dati** (rotte in XML `<flightplan>`, terreno per la scena), non come UI
+   condivisa: il bus resta l'albero delle proprietà (ADR 0005).

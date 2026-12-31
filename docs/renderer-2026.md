@@ -290,7 +290,11 @@ statica a 1440p; screenshot.
 - FG piccolo/headless + websocket o shared memory;
 - camera libera, posizione/orientamento, input di volo;
 - animazioni aereo (superfici, carrello, luci), livery;
-- HUD strumenti base.
+- HUD strumenti base — **fatto**: etichette, nastri (`tape`/`gauge`) e scala di
+  beccheggio (`ladder`) dell'HUD di FG (`$FG_ROOT/Huds/*.xml`, `/sim/hud/*`,
+  `--enable-hud`), cioè velocità/quota/prua e orizzonte artificiale a schermo;
+  restano `dial`/`turn-bank-indicator`/`runway` e le opzioni della ladder che
+  chiedono dati che non calcoliamo ([`docs/hud.md`](hud.md)).
 
 **Accettazione**: volo manuale con G91, animazioni corrette, latenza <2 frame.
 
@@ -367,6 +371,19 @@ Prossimo (F1):
 4. HUD profiler CPU/GPU per pass; confronto screenshot con FG HDR.
 5. Solo dopo: patch FG `--no-render` e shared memory (F2).
 
+**Catena HDR (F1, C171)**: geometria → MSAA 4x → resolve → TAA → **bloom** →
+tonemap ACES → 8 bit. Il bloom (`crates/fg-render/src/bloom.rs`,
+`shaders/bloom.wgsl`) è un bright-pass a soglia 1.0 seguito da una piramide a 5
+livelli (box 2x2 in discesa, tent 3x3 additivo in salita) ricomposta come
+`hdr + 0.35 * piramide` prima del tonemap. Serve a non dover mai disegnare i
+quad finti che FG usa per le luci (`Effects/lights/procedural_light.ac` è una
+lastra 2x2 m con un `.eff` additivo): quei modelli restano **saltati**, e le
+spie con `<emission>2.0</emission>` (bassa pressione olio/carburante del G91)
+diventano aloni invece di rettangoli bianchi. Misurato: alone +2.9% di luminanza
+media attorno alle spie, **0.000%** di pixel cambiati fuori dall'area della
+spia, costo dentro il rumore della misura (17.0 vs 17.2 ms a 1663x1274 con
+`--frames 10`). Regressione: `scripts/bloom-check.sh`, A/B con `FG_NO_BLOOM=1`.
+
 **F2 in corso** (ponte httpd): posizione/assetto con matrice radice per frame,
 stato letto in un thread (~1,7 MB, una richiesta `/json/?d=4`, ~75-95 ms) e
 **animazioni XML live per mesh** (storage buffer di matrici, `instance_index`).
@@ -376,7 +393,8 @@ Misura: finestra 100 fps, 10-11 snapshot/s, posa che cambia con i switch in FG
 del polling `/json/`), con due bug di FG corretti (un `created` sempre `null` e
 i listener dei padri spenti fuori da `/sim`). **C71**: livree come in FG —
 `<texture-prop>` del modello e Canvas del G91 (base + sporco + simboli composti
-in un PNG in cache). Restano per F2: normal map/PBR per-livrea, HUD strumenti;
+in un PNG in cache). Restano per F2: normal map/PBR per-livrea, i `dial`/`turn-bank-indicator`/`runway`
+dell'HUD (etichette, nastri e ladder ci sono, `docs/hud.md`);
 la patch FG `--no-render` + shared memory viene dopo.
 
 ---

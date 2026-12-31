@@ -97,7 +97,15 @@ pub struct Config {
     pub model_xml: PathBuf,
     pub initial: Initial,
     /// FG-side defaults the model expects to find (`--property=path=value`).
+    ///
+    /// Careful: FG's JSBSim wrapper applies `--property` **only** to names
+    /// containing `simulation` (`src/FDM/JSBSim/JSBSim.cpp`), so this list is
+    /// documentation plus the rate options; nodes the model needs must be
+    /// created by a `<property>` declaration (see `glue_inputs`).
     pub seed: Vec<(String, f64)>,
+    /// The nodes FG's controls→FCS glue reads, declared in the copied model so
+    /// they exist before JSBSim sets its outputs up (`glue::sources`).
+    pub glue_inputs: Vec<String>,
     /// UDP port for the `FGNetFDM` stream.
     pub fdm_port: u16,
     /// TCP port of JSBSim's `set`/`get` input socket.

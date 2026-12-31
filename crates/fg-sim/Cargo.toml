@@ -12,5 +12,6 @@ fg-scene = { path = "../fg-scene" }
 log.workspace = true
 libc.workspace = true
 roxmltree.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

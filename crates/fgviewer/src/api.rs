@@ -11,6 +11,7 @@
 //! get <path>                -> <value>
 //! getm <path> <path> …      -> path=value per line, then "."
 //! tree [prefix]             -> path=value per line, then "."
+//! lights                    -> JSON of the active aircraft lights, then "."
 //! ```
 //!
 //! Line-based on purpose: no HTTP/CORS, no JSON parsing, and `nc` is enough to

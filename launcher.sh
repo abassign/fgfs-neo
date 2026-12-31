@@ -38,4 +38,25 @@ args=()
 if [[ " $* " != *" --open"* ]]; then
   args+=(--open)
 fi
+
+# Un launcher già attivo viene riusato (stessa porta, stessa pagina), ma dopo
+# aver ricompilato quel processo è **vecchio**: continuerebbe a lanciare il
+# renderer con le opzioni di prima (per esempio `--obj` invece dello scenario
+# di FG). Se il binario è più recente del processo attivo, si passa --restart.
+if [[ " $* " != *" --restart"* ]]; then
+  bin="$HERE/target/release/fg-launcher"
+  mtime=$(stat -c %Y "$bin" 2>/dev/null || echo 0)
+  now=$(date +%s)
+  while read -r pid; do
+    [[ -z $pid ]] && continue
+    et=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')
+    [[ -z $et ]] && continue
+    if ((mtime > now - et)); then
+      echo "launcher.sh: launcher attivo (pid $pid) più vecchio del binario: riavvio"
+      args+=(--restart)
+      break
+    fi
+  done < <(pgrep -f "target/release/fg-launcher" 2>/dev/null || true)
+fi
+
 exec ./target/release/fg-launcher "${args[@]}" "$@"

@@ -14,12 +14,14 @@ glam.workspace = true
 env_logger.workspace = true
 log.workspace = true
 fg-assets = { path = "../fg-assets" }
+fg-route = { path = "../fg-route" }
 fg-render = { path = "../fg-render" }
 fg-scene = { path = "../fg-scene" }
 fg-sim = { path = "../fg-sim" }
+image.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 serde_json.workspace = true
+roxmltree.workspace = true
 
 [dev-dependencies]
-roxmltree.workspace = true

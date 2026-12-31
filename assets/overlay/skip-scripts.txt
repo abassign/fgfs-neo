@@ -5,9 +5,13 @@
 #   <aircraft folder>|<path inside the folder>
 #
 # Every skipped file is logged. A rule that matches nothing is inert.
-
-# `ab-camera`: the aircraft's camera automation (a Nasal timer-driven state
-# machine that moves `/sim/current-view/*`). The renderer has its own port
-# (`crates/fgviewer/src/ab_camera.rs`, same properties, same phases) driven by its
-# own clock, so running both would fight over the camera.
-G91-R1B_HD|Nasal/AB-camera/ab-camera.nas
+#
+# **Nothing is skipped today.** The one entry there used to be was
+# `G91-R1B_HD|Nasal/AB-camera/ab-camera.nas`, replaced by
+# `fgviewer/src/ab_camera.rs`; that port was deleted (docs/backlog.md, fourth
+# pass) because it starved the aircraft's own script — it consumed
+# `…/ab-camera/to/set-position` first, so the Nasal listener never saw a request.
+# The rule stayed behind and kept the script **off**, which left
+# `sim/current-view/ab-camera/to/status` unset: the G91's engine starter waits
+# for that handshake (`start_FastPreamble`) and with it `nil` the automatic
+# start stood at "#1 -> start fast procedure" forever (C167).

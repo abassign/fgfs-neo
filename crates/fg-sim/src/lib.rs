@@ -11,12 +11,14 @@
 //! [`paths`] resolves where the *external* FlightGear trees live (data, build,
 //! aircraft): run time, never compile time.
 
+pub mod control;
 pub mod jsbsim;
 pub mod live;
 pub mod mirror;
 pub mod net_fdm;
 pub mod paths;
 pub mod rates;
+pub mod weather;
 pub mod ws;
 
 pub use mirror::{Delta, MirrorTree, PropertyMirror};

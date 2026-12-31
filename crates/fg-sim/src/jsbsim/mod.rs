@@ -25,8 +25,20 @@
 //! | [`stream`] | the CSV property streams and their `<LABELS>` alignment |
 //! | [`discovery`] | what the aircraft's model declares (FDM file, nodes, engines) |
 //! | [`mirror`] | FG's `/engines/engine[i]/…` mirror (`FGJSBsim::Run`) |
+//! | [`glue`] | FG's **controls → FCS** copy (`JSBSim::copyFromControls`) |
 //! | [`os`] | ports, stale processes, `PDEATHSIG`, cache paths, `LD_LIBRARY_PATH` |
 //! | [`compat`] | **workarounds only**, one entry each in `docs/compat-ledger.md` |
+//!
+//! ## The property manager's root prefix (measured, C169)
+//!
+//! JSBSim resolves a **relative** name under its root prefix `/fdm/jsbsim/` and a
+//! name with a **leading `/`** under the real root. In FlightGear the real root
+//! *is* FG's tree (`FGPropertyManager(globals->get_props())`), which is how an
+//! aircraft `<system>` reaches FG's own nodes: `Systems/G91-autopilot.xml` writes
+//! `/controls/engines/engine/throttle` — FG's `FGControls` node — and FG's
+//! `copyFromControls` hands it to the FCS. With a child process the two halves
+//! are two trees, so the absolute writes are published as they are (`native_path`
+//! keeps a leading `/`) and the copy is [`glue`].
 //!
 //! ## Unsupported
 //!
@@ -39,6 +51,7 @@ mod compat;
 mod config;
 mod control;
 mod discovery;
+pub mod glue;
 mod mirror;
 mod os;
 mod process;

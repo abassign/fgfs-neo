@@ -58,6 +58,10 @@ pub fn live_paths(
         .map(|l| {
             let mut all = l.condition_paths();
             all.extend(l.animation_paths());
+            // I driver delle luci: li calcola l'FDM (l'impianto di illuminazione
+            // dell'aereo) e li legge solo il renderer, quindi nessuna animazione
+            // li nomina (C177).
+            all.extend(l.light_paths());
             all
         })
         .unwrap_or_default()
@@ -82,6 +86,15 @@ pub fn live_paths(
     for i in 0..3 {
         let path = format!("systems/electric/bus[{i}]/V");
         if declared.contains_key(&format!("/fdm/jsbsim/{path}")) && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    // FG's controls→FCS glue (C169): the aircraft's systems write `controls/…`
+    // and JSBSim's engine reads `fcs/…-cmd-norm`; in FG the two are the same
+    // tree, here the copy is ours (`fg_sim::jsbsim::glue`), so those controls
+    // must travel in the stream.
+    for path in fg_sim::jsbsim::glue::sources(engine_count) {
+        if !paths.contains(&path) {
             paths.push(path);
         }
     }
@@ -115,6 +128,17 @@ pub fn live_paths(
             "FDM: {} properties asked ({script_owned} of them created by the scripts)",
             paths.len() + script_owned
         );
+    }
+    // PROBE temporaneo (da rimuovere)
+    for p in [
+        "systems/autopilot/speed-pid-output-throttle",
+        "systems/autopilot/speed-pid-output-throttle-lag",
+        "controls/engines/engine[0]/throttle",
+        "systems/autopilot/speed-throttle-active",
+    ] {
+        if !paths.contains(&p.to_string()) {
+            paths.push(p.to_string());
+        }
     }
     paths.sort();
     paths.dedup();

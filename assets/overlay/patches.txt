@@ -13,7 +13,23 @@
 # not contain '|'. A rule that matches nothing is inert: it is not an error, but
 # `scripts/smoke.sh` runs with the G91 and the log will show when one bites.
 
-# Empty: no aircraft needs a patch right now.
+# The G91 collimator script (`SFOM_83A_01.nas`) reads the view config through
+# `/sim/view/config/…`, which FlightGear resolves to `view[0]` (SGPropertyNode
+# lists children, so no index means the first "view" child), and calls
+# `string.trim(getValue())` on it: in FG the XML value has type *unspecified*
+# (a string). Our property loader infers numbers, so `string.trim(0.0)` raised
+# "object has no size()" and the timer that lights the reticle never ran.
+# The rule names `view[0]` explicitly and skips the trim (C215).
+G91-R1B_HD|Models/Parts/Canopy/Gauges/SFOM_83A/SFOM_83A_01.nas|xOffset0 = string.trim(props.globals.getNode("sim/view/config/x-offset-m",1).getValue());|xOffset0 = props.globals.getNode("/sim/view[0]/config/x-offset-m",1).getValue();
+G91-R1B_HD|Models/Parts/Canopy/Gauges/SFOM_83A/SFOM_83A_01.nas|yOffset0 = string.trim(props.globals.getNode("sim/view/config/y-offset-m",1).getValue());|yOffset0 = props.globals.getNode("/sim/view[0]/config/y-offset-m",1).getValue();
+# With the collimator lamp switched on and only battery power (bus[1] ~14 V ->
+# tension factor 0.2) in daylight, the script computes `whiteLight_sun =
+# lightIntesity - ambient*0.9` negative: the material `<transparency>` clips
+# it to 0 and the reticle glass disappears **exactly when the lamp is turned
+# on** (C217). Floor the alpha while the lamp is on so the emissive reticle
+# stays visible; with the engine running (bus ~28 V) the result is unchanged
+# at night and only slightly more opaque in daylight.
+G91-R1B_HD|Models/Parts/Canopy/Gauges/SFOM_83A/SFOM_83A_01.nas|whiteLight_sun = lightIntesity - whiteLight_sun * 0.9;|whiteLight_sun = lightIntesity - whiteLight_sun * 0.9; if (whiteLight_sun < 0.25) whiteLight_sun = 0.25;
 #
 # The G91 engine start used to be patched here. It reads
 # `fdm/jsbsim/propulsion/engine[0]/n1|n2`, and `JSBSim --catalog` (and

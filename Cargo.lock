@@ -611,8 +611,10 @@ dependencies = [
  "anyhow",
  "earcutr",
  "fg-nasal",
+ "fg-navdata",
  "fg-props",
  "fg-scene",
+ "flate2",
  "glam",
  "image",
  "log",
@@ -639,6 +641,14 @@ name = "fg-nasal"
 version = "0.1.0"
 
 [[package]]
+name = "fg-navdata"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "log",
+]
+
+[[package]]
 name = "fg-props"
 version = "0.1.0"
 dependencies = [
@@ -661,6 +671,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fg-route"
+version = "0.1.0"
+dependencies = [
+ "fg-navdata",
+ "fg-props",
+ "log",
+ "roxmltree",
+]
+
+[[package]]
 name = "fg-scene"
 version = "0.1.0"
 dependencies = [
@@ -678,6 +698,7 @@ dependencies = [
  "libc",
  "log",
  "roxmltree",
+ "serde",
  "serde_json",
  "ureq",
 ]
@@ -692,9 +713,11 @@ dependencies = [
  "fg-assets",
  "fg-props",
  "fg-render",
+ "fg-route",
  "fg-scene",
  "fg-sim",
  "glam",
+ "image",
  "log",
  "roxmltree",
  "serde_json",

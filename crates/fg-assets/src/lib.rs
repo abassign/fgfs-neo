@@ -6,7 +6,9 @@
 
 pub mod ac3d;
 pub mod aircraft;
+pub mod airport_lights;
 pub mod anim;
+pub mod btg;
 pub mod canvas;
 pub mod commands;
 pub mod dialog;
@@ -19,8 +21,17 @@ pub mod menu;
 pub mod nasal_host;
 pub mod nasal_props_low;
 pub mod obj;
+pub mod osm;
+pub mod osm_buildings;
+pub mod osm_collide;
+pub mod osm_night;
+pub mod osm_roads;
+pub mod osm_shared;
+pub mod osm_trees;
 pub mod prop_bridge;
+pub mod scenery;
 pub mod submodels;
+pub mod terrain;
 pub mod views;
 
 use std::path::Path;
@@ -29,6 +40,12 @@ use anyhow::Context;
 use fg_scene::Scene;
 
 pub use filter::ModelFilter;
+
+/// The navigation database lives in its own crate since A17 (`fg-navdata`):
+/// it has no dependency on the scene (or on anything else) and the route
+/// planner (`fg-route`) needs it without the asset loaders. The name is kept
+/// so the Nasal bindings and the binaries read `crate::navdata::…` as before.
+pub use fg_navdata as navdata;
 
 /// Load a FlightGear aircraft model tree (`<model><path>` + offsets).
 pub fn load_aircraft_model(

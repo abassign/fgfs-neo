@@ -51,6 +51,45 @@ impl ViewSpec {
     }
 }
 
+/// The built-in views of the UFO pointer (C222): not an aircraft in
+/// `$FG_ROOT/Aircraft`, so the list lives here and both the launcher (View tab)
+/// and the viewer read it from one place.
+///
+/// View 0 looks along the pointer (first person, 65°); view 1 orbits it from
+/// outside (chase, 55°).
+pub fn builtin_ufo_views() -> Vec<ViewSpec> {
+    vec![
+        ViewSpec {
+            number: 0,
+            name: "UFO".into(),
+            kind: "lookfrom".into(),
+            internal: true,
+            from_model: true,
+            offset: [0.0, 0.35, 0.0],
+            fov_deg: 65.0,
+            near_m: 0.05,
+            far_m: 120_000.0,
+            ..Default::default()
+        },
+        ViewSpec {
+            number: 1,
+            name: "UFO esterna".into(),
+            kind: "lookat".into(),
+            internal: false,
+            from_model: false,
+            // No fixed offset: a chase/orbit view around the model centre
+            // (the aircraft when one is selected, radius-driven distance ≥ 20 m;
+            // the pointer marker standalone, ≥ 8 m). Dragging orbits it.
+            offset: [0.0, 0.0, 0.0],
+            fov_deg: 55.0,
+            near_m: 0.05,
+            far_m: 120_000.0,
+            chase_distance_m: -8.0,
+            ..Default::default()
+        },
+    ]
+}
+
 /// Tutte le viste dichiarate dall'aereo, ordinate per `n`.
 pub fn parse(tree: &Tree) -> Vec<ViewSpec> {
     let Some(sim) = tree.get_node("/sim") else {

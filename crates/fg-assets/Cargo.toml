@@ -9,6 +9,7 @@ authors.workspace = true
 [dependencies]
 fg-nasal = { path = "../fg-nasal" }
 fg-props = { path = "../fg-props" }
+fg-navdata = { path = "../fg-navdata" }
 anyhow.workspace = true
 log.workspace = true
 thiserror.workspace = true
@@ -16,4 +17,6 @@ fg-scene = { path = "../fg-scene" }
 glam.workspace = true
 roxmltree.workspace = true
 earcutr.workspace = true
+# `Airports/apt.dat.gz` is gzip; FG accepts plain `.dat` too (magic-byte sniff).
+flate2 = "1"
 image.workspace = true

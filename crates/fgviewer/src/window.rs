@@ -14,8 +14,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use fg_assets::live::LiveModel;
+use fg_render::hud::Target as HudTarget;
 use fg_render::{Camera, DrawGroup, GpuScene, Renderer};
-use fg_scene::{Aabb, MeshPose, Scene, ground::LocalFrame};
+use fg_scene::{
+    Aabb, MeshPose, Scene,
+    ground::{LocalFrame, TerrainHeights},
+};
 use glam::{Mat4, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -24,6 +28,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use crate::interact;
+use crate::keymap::{VIEW_PAN_STEP, letter_key, pan_axis};
+pub use crate::view_offset::apply_view_offset;
+use crate::view_offset::keep_passes;
 
 pub struct View {
     pub bounds: Aabb,
@@ -60,102 +67,17 @@ impl View {
     }
 }
 
-/// The pass parameters of a camera (`light_dir`, sky, fog, shadows) are decided
-/// once: moving the eye must not reset them.
-fn keep_passes(from: &Camera, to: &mut Camera) {
-    to.light_dir = from.light_dir;
-    to.sun_dir = from.sun_dir;
-    to.sky_up = from.sky_up;
-    to.fog_density = from.fog_density;
-    to.sky_visible = from.sky_visible;
-    to.shadows = from.shadows;
-}
-
-/// The letter of a key press, **including** the control codes CTRL produces:
-/// `CTRL+V` arrives as `Character("\u{16}")`, not as `"v"`, so a plain
-/// `eq_ignore_ascii_case("v")` never matches and FG's CTRL+V did nothing (C122).
-fn letter_key(key: &winit::keyboard::Key) -> Option<char> {
-    let winit::keyboard::Key::Character(text) = key else {
-        return None;
-    };
-    let mut chars = text.chars();
-    let c = chars.next()?;
-    if chars.next().is_some() {
-        return None;
-    }
-    match c {
-        'a'..='z' | 'A'..='Z' => Some(c.to_ascii_lowercase()),
-        // 0x01..=0x1a is CTRL+A..CTRL+Z.
-        '\u{1}'..='\u{1a}' => char::from_u32(u32::from(c) + 0x60),
-        _ => None,
-    }
-}
-
-/// Step of one CTRL+SHIFT+arrow press, metres (Alt multiplies it).
-const VIEW_PAN_STEP: f32 = 0.1;
-
-/// Which axis a CTRL+SHIFT key moves, in FG's viewpoint frame: `0` = x (right),
-/// `1` = y (up), `2` = z (**back**), with the sign of the step.
+/// Whether a wheel turn zooms the camera (C214).
 ///
-/// The arrows are the two axes a person walks: left/right and forward/back —
-/// `Up` brings the viewpoint **towards** the aircraft, `Down` away from it. The
-/// vertical axis is on the page keys (`PageUp` up, `PageDown` down).
-fn pan_axis(key: &winit::keyboard::Key) -> Option<(usize, f32)> {
-    use winit::keyboard::{Key, NamedKey};
-    let Key::Named(named) = key else {
-        return None;
-    };
-    Some(match named {
-        NamedKey::ArrowRight => (0, 1.0),
-        NamedKey::ArrowLeft => (0, -1.0),
-        // x right / y up / z back: towards the aircraft means *less* z.
-        NamedKey::ArrowUp => (2, -1.0),
-        NamedKey::ArrowDown => (2, 1.0),
-        NamedKey::PageUp => (1, 1.0),
-        NamedKey::PageDown => (1, -1.0),
-        _ => return None,
-    })
-}
-
-/// Runtime viewpoint offsets, FG style (C122): `/sim/current-view/{x,y,z}-offset-m`
-/// moves the **eye** in camera space (x right, y up, z back) and the direction
-/// stays, so the subject slides in the frame — the mouse turns, these move.
-///
-/// `adjust` is the property, `base` the offset the view already declares: FG
-/// keeps the declared offset *inside* the property (`View` ties it to
-/// `getAdjust*Offset_m`, which starts at the view's own value), so only the
-/// difference is a pan and a view swap does not double the offset.
-pub fn apply_view_offset(camera: &Camera, adjust: [f32; 3], base: [f32; 3]) -> Camera {
-    let pan = Vec3::new(
-        adjust[0] - base[0],
-        adjust[1] - base[1],
-        adjust[2] - base[2],
-    );
-    if pan.length_squared() <= 0.0 {
-        return *camera;
-    }
-    let offset = camera.right * pan.x + camera.up * pan.y - camera.forward * pan.z;
-    panned(camera, offset)
-}
-
-/// Same camera with the eye translated: the direction is kept, so the subject
-/// slides in the frame instead of the view rotating (that is what the mouse
-/// look does).
-fn panned(camera: &Camera, offset: Vec3) -> Camera {
-    if offset.length_squared() <= 0.0 {
-        return *camera;
-    }
-    let mut moved = Camera::look_dir(
-        camera.eye + offset,
-        camera.forward,
-        camera.up,
-        camera.fov_deg,
-        camera.aspect,
-        camera.near,
-        camera.far,
-    );
-    keep_passes(camera, &mut moved);
-    moved
+/// - `ctrl`: CTRL+wheel zooms in every view (C203/C204).
+/// - Without CTRL the wheel first goes to the control under the cursor (FG's
+///   buttons 3/4, C186); in **external** views (no view, or an external one)
+///   a turn nobody consumed falls back to zoom, like FG. That also covers the
+///   case where the window does not have keyboard focus: Wayland delivers the
+///   pointer events but the modifier state only to the focused surface, so
+///   `self.ctrl` stays false and CTRL+wheel looked dead in the external views.
+fn wheel_zooms(ctrl: bool, external: bool, control_took_it: bool) -> bool {
+    ctrl || (!control_took_it && external)
 }
 
 /// How far above the terrain the eye stops, metres. Enough that the near plane
@@ -169,11 +91,20 @@ const GROUND_MARGIN: f32 = 0.6;
 /// the frame is the local vertical at the aircraft: heights are measured along
 /// it, not along Z, because the scenery is ECEF (`fg_scene::ground`).
 pub struct Ground {
-    pub scene: Scene,
+    /// Triangles bucketed in the local frame (one query touches one cell).
+    pub heights: TerrainHeights,
     pub frame: LocalFrame,
 }
 
 impl Ground {
+    /// Index `scene` for the camera clamp (the grid is built once per terrain).
+    pub fn new(scene: &Scene, frame: LocalFrame) -> Self {
+        Self {
+            heights: TerrainHeights::build(scene, &frame),
+            frame,
+        }
+    }
+
     /// Raises `camera` until its eye is above the terrain, keeping it aimed at
     /// `pivot` (the aircraft) when it was looking at a point. Returns the lift in
     /// metres, `0.0` when the eye was already above the ground.
@@ -183,9 +114,7 @@ impl Ground {
     pub fn lift(&self, camera: &mut Camera, shift: [f64; 3], pivot: Option<Vec3>) -> f32 {
         let eye_tile = camera.eye + Vec3::new(shift[0] as f32, shift[1] as f32, shift[2] as f32);
         let local = self.frame.to_local(eye_tile);
-        let Some(height) =
-            fg_scene::ground::ground_height(&self.scene, &self.frame, local.x, local.y)
-        else {
+        let Some(height) = self.heights.height(local.x, local.y) else {
             return 0.0; // outside the tile: nothing to hit
         };
         let lift = height + GROUND_MARGIN - local.z;
@@ -223,16 +152,55 @@ impl Ground {
     pub fn height_under(&self, eye: Vec3, shift: [f64; 3]) -> Option<f32> {
         let eye_tile = eye + Vec3::new(shift[0] as f32, shift[1] as f32, shift[2] as f32);
         let local = self.frame.to_local(eye_tile);
-        fg_scene::ground::ground_height(&self.scene, &self.frame, local.x, local.y)
-            .map(|h| local.z - h)
+        self.heights.height(local.x, local.y).map(|h| local.z - h)
+    }
+
+    /// Terrain elevation (metres, same datum as `alt` in `placement_matrix`)
+    /// at a geodetic position, from the unshifted terrain scene.
+    pub fn geod_height(&self, origin_ecef: [f64; 3], lat: f64, lon: f64) -> Option<f64> {
+        let p = fg_scene::geo::geod_to_scene64(origin_ecef, lat, lon, 0.0);
+        let local = self
+            .frame
+            .to_local(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32));
+        let h = self
+            .heights
+            .height(local.x, local.y)
+            .or_else(|| self.heights.height_near(local.x, local.y, 2.0))?;
+        Some(f64::from(h - local.z))
     }
 }
 
 /// GPU scenes plus the transform of the aircraft group and its animations.
 pub struct WindowScene {
     pub static_scene: Option<GpuScene>,
+    /// OpenStreetMap layer (roads/railways/buildings, C220), drawn in the same
+    /// shifted frame as the terrain; `None` when the [OSM] tab has it off.
+    pub osm_scene: Option<GpuScene>,
+    /// Airport lights as 3D objects (C232), own GPU scene plus metadata for
+    /// the per-frame poses (day/night, PAPI sectors, REIL flash).
+    pub airport_lights: Option<GpuScene>,
+    pub airport_lights_meta: Option<fg_assets::airport_lights::AirportLights>,
+    /// Centre the current airport light set was built around, and the navdata
+    /// store used to rebuild it when the aircraft flies elsewhere (C233).
+    pub airport_lights_ref: Option<(f64, f64)>,
+    pub airport_models_sig: Option<String>,
+    pub nav_store: Option<Arc<fg_assets::navdata::Store>>,
+    /// Terrain pager on FlightGear's scenery (`--scenery`): re-centres when the
+    /// aircraft enters another bucket.
+    pub world: Option<crate::world::World>,
     pub aircraft: Option<GpuScene>,
     pub aircraft_model: Mat4,
+    /// Built-in UFO pointer (C222): state and terrain clamp run in the frame
+    /// loop; `None` for normal aircraft.
+    pub ufo: Option<crate::ufo::Ufo>,
+    /// Model matrix of the UFO viewpoint (used by view 0); independent from
+    /// `aircraft_model` when a real aircraft is loaded too.
+    pub ufo_model: Mat4,
+    /// True when a real aircraft scene was loaded (`--aircraft`/`--ac`), so the
+    /// UFO is an extra viewpoint around it instead of the only model.
+    pub has_aircraft: bool,
+    /// ECEF origin of the scenery frame, for placing the UFO pointer as it moves.
+    pub origin_ecef: Option<[f64; 3]>,
     /// Model with the per-object animation plan (aircraft XML only).
     pub anim: Option<LiveModel>,
     /// Live link to FG (state + animated properties), if `--fg`.
@@ -260,6 +228,19 @@ pub struct WindowScene {
     pub fdm_commands: Vec<String>,
     /// Regia Nasal dell'aereo (timer + listener), se non c'è FG.
     pub nasal: Option<fg_assets::nasal_host::NasalRuntime>,
+    /// Live Canvas surfaces (C215): aircraft data root and the placements whose
+    /// textures were composed at load.
+    pub canvas_root: Option<std::path::PathBuf>,
+    pub canvas_initial: Vec<fg_assets::canvas::CanvasPlacement>,
+    /// Live livery switch (C216): aircraft data root and the (mesh, slot) pairs
+    /// that carry a livery texture.
+    pub livery_root: Option<std::path::PathBuf>,
+    pub livery_slots: Vec<(usize, u8)>,
+    /// Il navigatore di rotta (`FGRouteMgr`, A18/R5): specchia il piano in
+    /// `/autopilot/route-manager/*`, legge il nodo `input` (i comandi `@CLEAR` /
+    /// `@ACTIVATE` / `@INSERTn:` di FG) e pubblica ogni frame la guida —
+    /// distanza e rilevamento dal waypoint attivo, `wp[1]`, `wp-last`, `ete`.
+    pub route: Option<fg_route::RouteManager>,
     /// Albero su cui le animazioni leggono i valori (riusato ogni frame).
     pub props: fg_props::Tree,
     /// Vista dell'aereo scelta (`/sim/view[n]`, C80/C82): se c'è, la camera
@@ -274,6 +255,8 @@ pub struct WindowScene {
     pub model_radius: f32,
     /// Direction from the sun (scene frame), from FG's ephemeris.
     pub light: Option<Vec3>,
+    /// Moon: (direction towards it, illuminated fraction 0..1, phase 0..1).
+    pub moon: Option<(Vec3, f32, f32)>,
     /// Floating origin (C97): spostamento in f64 della scena, fissato alla
     /// posizione iniziale dell'aereo. Senza, a ~1.3 km dall'origine il passo
     /// f32 (0,155 mm) confonde gli strati dei pannelli incisi e muovendo la
@@ -281,6 +264,11 @@ pub struct WindowScene {
     pub shift: Option<[f64; 3]>,
     /// Terreno su cui la camera non deve scendere (C120).
     pub ground: Option<Ground>,
+    /// Geodetic position for the sun when there is no live FDM (`--at`/`--focus`).
+    pub geod: Option<(f64, f64)>,
+    /// FlightGear's 2D HUD (`/sim/hud/*`): drawn after tone mapping, in its own
+    /// pass, from the labels of `$FG_ROOT/Huds/<path>`.
+    pub hud: crate::hud::Runtime,
 }
 
 impl WindowScene {
@@ -352,101 +340,7 @@ fn coerce_value(text: &str, node_type: Option<&str>) -> fg_props::PropValue {
     }
 }
 
-/// Camera della vista dell'aereo (`/sim/view[n]`): gli offset sono espressi in
-/// FG come x destra / y su / z indietro e vengono portati nello spazio del
-/// modello (X indietro, Y destra, Z su) e poi nel mondo con la matrice radice.
-#[allow(clippy::too_many_arguments)]
-pub fn aircraft_camera(
-    spec: &fg_assets::views::ViewSpec,
-    aircraft_model: Mat4,
-    model_center: Vec3,
-    model_radius: f32,
-    up: Vec3,
-    aspect: f32,
-    look_yaw_deg: f32,
-    look_pitch_deg: f32,
-    zoom: f32,
-) -> Camera {
-    // Vista esterna senza offset propri (le 1..6 di FG): è una **chase**
-    // rispetto al baricentro del modello (+X = dietro), non all'origine.
-    // Vista esterna senza offset propri (le `lookat` del G91): chase rispetto al
-    // baricentro, a una distanza che sta **fuori** dal modello (+X = dietro).
-    let chase = !spec.internal && spec.offset.iter().all(|v| v.abs() < 1e-6);
-    let offset = if chase {
-        let d = spec.chase_distance_m.abs().max(model_radius * 1.7).max(6.0);
-        model_center + Vec3::new(d, 0.0, model_radius * 0.25 + 1.5)
-    } else {
-        Vec3::from_array(spec.model_offset())
-    };
-    let eye = aircraft_model.transform_point3(offset);
-    let pitch = spec.pitch_offset_deg.to_radians();
-    let heading = spec.heading_offset_deg.to_radians();
-    // Forward in **model** axes (X aft, Y right, Z up), from FG's own rotation:
-    // `View::recalcLookFrom` builds `fromYawPitchRollDeg(-heading, pitch, roll)`
-    // in the simulation frame (x forward, y right, z **down**) and applies it to
-    // +x. So a negative `pitch-offset-deg` looks **down** (the G91's cockpit view
-    // has -12.6) and a positive `heading-offset-deg` turns **left** — both signs
-    // were the wrong way round here, and the cockpit view looked at the sky
-    // instead of the panel (C155).
-    let mut forward = aircraft_model
-        .transform_vector3(Vec3::new(
-            -pitch.cos() * heading.cos(),
-            -pitch.cos() * heading.sin(),
-            pitch.sin(),
-        ))
-        .normalize();
-    if !forward.is_finite() || forward.length_squared() < 1e-6 {
-        forward = (aircraft_model.transform_point3(Vec3::new(-100.0, 0.0, 0.0)) - eye).normalize();
-    }
-    // Mouse-look (tasto destro) sopra la vista: imbardata attorno all'asse
-    // verticale locale, poi beccheggio attorno all'asse destro.
-    if look_yaw_deg.abs() > 1e-3 || look_pitch_deg.abs() > 1e-3 {
-        let rot_y = Mat4::from_axis_angle(up, look_yaw_deg.to_radians());
-        let right = forward.cross(up).normalize();
-        let rot_p = Mat4::from_axis_angle(right, look_pitch_deg.to_radians());
-        forward = (rot_p * rot_y).transform_vector3(forward).normalize();
-    }
-    let (target, near, far) = if spec.internal {
-        (
-            eye + forward * 100.0,
-            spec.near_m.max(0.01),
-            spec.far_m.max(1000.0),
-        )
-    } else {
-        // vista esterna: si guarda l'aereo (baricentro + target offset)
-        let mut center = model_center;
-        let t = spec.model_target_offset();
-        center += Vec3::from_array(t);
-        let target = aircraft_model.transform_point3(center);
-        let dist = (target - eye).length().max(0.5);
-        (
-            (target),
-            (dist * 0.01).max(0.05),
-            (dist * 100.0).max(1000.0),
-        )
-    };
-    // zoom = fov della vista diviso il fattore della rotellina (clamp 3°..120°)
-    if std::env::var_os("FG_LOG_CAMERA").is_some() {
-        log::info!(
-            "camera vista {}: chase={chase} eye={:?} target={:?} aereo={:?} dist={:.1} fov={:.0}°",
-            spec.number,
-            eye,
-            target,
-            aircraft_model.transform_point3(Vec3::ZERO),
-            (target - eye).length(),
-            spec.fov_deg
-        );
-    }
-    let fov = (spec.fov_deg / zoom.max(0.01)).clamp(3.0, 120.0);
-    let mut camera = Camera::look_dir(eye, forward, up, fov, aspect, near, far);
-    camera.sky_up = up;
-    if !spec.internal {
-        // per le esterne il bersaglio è l'aereo, non l'infinito davanti
-        camera = Camera::look_at_fov(eye, target, up, fov, aspect, near, far);
-        camera.sky_up = up;
-    }
-    camera
-}
+pub use crate::view_camera::aircraft_camera;
 
 pub struct StartView {
     pub width: u32,
@@ -460,9 +354,32 @@ pub struct StartView {
     pub look_pitch: f32,
     /// Control socket receiver (`--api-port`), applied in the frame loop.
     pub api: Option<std::sync::mpsc::Receiver<crate::api::Request>>,
+    /// FG data root, for the joystick input profiles (`Input/Joysticks`).
+    pub fgdata: Option<std::path::PathBuf>,
+    /// Views the `V` key may cycle (from the View tab); `None` = all.
+    pub views_enabled: Option<Vec<i32>>,
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Keys that drive the built-in UFO viewpoint (C222): W/S forward/back,
+/// R/F (or Home/End) rise/fall, A/D strafe, arrows roll/pitch, Z/X rudder,
+/// PageUp/PageDown throttle, B reverse.
+/// Keys that drive the built-in UFO viewpoint (C228): arrows = movement
+/// directions relative to the view, PageUp/PageDown = rise/fall, End = stop.
+fn ufo_key(key: &winit::keyboard::Key) -> Option<&'static str> {
+    use winit::keyboard::{Key, NamedKey};
+    match key {
+        Key::Named(NamedKey::ArrowUp) => Some("ArrowUp"),
+        Key::Named(NamedKey::ArrowDown) => Some("ArrowDown"),
+        Key::Named(NamedKey::ArrowLeft) => Some("ArrowLeft"),
+        Key::Named(NamedKey::ArrowRight) => Some("ArrowRight"),
+        Key::Named(NamedKey::PageUp) => Some("PageUp"),
+        Key::Named(NamedKey::PageDown) => Some("PageDown"),
+        Key::Named(NamedKey::End) => Some("End"),
+        _ => None,
+    }
+}
+
 pub fn run(
     renderer: Renderer,
     scene: WindowScene,
@@ -471,6 +388,22 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::new().context("EventLoop::new")?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    if scene.ufo.is_some() {
+        log::info!(
+            "UFO: frecce = direzioni di spostamento · PgUp/PgDn = sali/scendi · Fine = velocità zero · tasto destro = guarda · V vista"
+        );
+    }
+    let clock_base = crate::clock::base_from_tree(&scene.props);
+    let enabled_views = start
+        .views_enabled
+        .unwrap_or_else(|| scene.views.iter().map(|v| v.number).collect());
+    let canvas_live =
+        crate::canvas_live::CanvasLive::new(scene.canvas_root.clone(), &scene.canvas_initial);
+    let livery_live = crate::livery_live::LiveryLive::new(
+        scene.livery_root.clone(),
+        scene.livery_slots.clone(),
+        &scene.props,
+    );
     let mut app = App {
         renderer: Some(renderer),
         scene: Some(scene),
@@ -479,6 +412,9 @@ pub fn run(
         height: start.height,
         state: None,
         dragging: false,
+        right_held: false,
+        hover_logged: None,
+        status: String::new(),
         last_cursor: None,
         // `--look-yaw`/`--look-pitch` start the window looking where the bench
         // asks (a cockpit panel is below the horizon: without it the switches
@@ -491,6 +427,11 @@ pub fn run(
         frames: 0,
         fps_t0: Instant::now(),
         session_start: Instant::now(),
+        clock_base,
+        clock_published: u64::MAX,
+        clock_gmt_written: String::new(),
+        latitude: None,
+        longitude: 0.0,
         pilot_g_damped: 1.0,
         instruments: crate::instruments::Instruments::default(),
         last_snapshot: None,
@@ -498,6 +439,9 @@ pub fn run(
         contact_offset: 0.0,
         ground_logged: false,
         pending_click: start.click_at,
+        route_input: None,
+        route_mirror: None,
+        gps: fg_route::Gps::default(),
         held: Vec::new(),
         mods: interact::Mods::default(),
         ctrl: false,
@@ -508,6 +452,14 @@ pub fn run(
         frame_ms_count: 0,
         cursor: None,
         api: start.api,
+        control: crate::control::Runtime::new(start.fgdata),
+        enabled_views,
+        screenshot_dir: crate::screenshot::saved_dir(),
+        pending_screenshot: false,
+        canvas_live,
+        livery_live,
+        ufo_keys: Vec::new(),
+        ufo_last: Instant::now(),
     };
     event_loop.run_app(&mut app).context("run_app")?;
     Ok(())
@@ -534,6 +486,16 @@ struct App {
     height: u32,
     state: Option<WindowState>,
     dragging: bool,
+    /// Tasto destro premuto: oltre a ruotare lo sguardo, è il modificatore che
+    /// manda la rotellina al comando sotto il cursore (abitudine comune: tasto
+    /// destro + rotella, come lo scroll di una finestra).
+    right_held: bool,
+    /// Ultimo bersaglio loggato dall'hover (per non stampare a ogni pixel).
+    hover_logged: Option<usize>,
+    /// Riga di stato nella barra del titolo: dice cosa vede il mouse e cosa ha
+    /// consumato un tasto o la rotellina. Un log da leggere mentre si punta è
+    /// inutile; il titolo si guarda.
+    status: String,
     last_cursor: Option<(f64, f64)>,
     /// Mouse-look della vista attiva (tasto destro), in gradi.
     look_yaw: f32,
@@ -551,6 +513,17 @@ struct App {
     /// Inizio della sessione: alimenta `/sim/time/*` (FG le aggiorna ogni frame,
     /// e gli script degli aerei le leggono: `ab-camera`, cronometri, timer).
     session_start: Instant,
+    /// UTC instant the session started from: `/sim/time/gmt` when the caller set
+    /// it (a `--prop` from the launcher), the system clock otherwise. The clock
+    /// published into the tree and the aircraft's own gauge advance from here.
+    clock_base: i64,
+    /// Last whole second published into `/sim/time/*`.
+    clock_published: u64,
+    /// Last `/sim/time/gmt` text written by the clock (to spot an external set).
+    clock_gmt_written: String,
+    /// Position of the pose, for the local time zone (`clock::zone_offset_secs`).
+    latitude: Option<f64>,
+    longitude: f64,
     /// When the last snapshot was applied (for `spin` integration).
     last_snapshot: Option<Instant>,
     /// Throttle for the grounding probe (1 Hz): compares the lowest animated
@@ -571,6 +544,10 @@ struct App {
     /// Start of the previous frame and the running sum, for the average interval
     /// shown next to the fps (`frame N ms`, read by the launcher, C125).
     last_frame_at: Option<Instant>,
+    /// Keys held for the built-in UFO pointer (C222).
+    ufo_keys: Vec<String>,
+    /// Last wall-clock tick used to integrate the UFO pointer.
+    ufo_last: Instant,
     frame_ms_sum: f64,
     frame_ms_count: u32,
     /// Cursor currently set (to avoid a window call per motion event).
@@ -578,6 +555,8 @@ struct App {
     /// Control socket (launcher/panels -> live tree): requests are applied at the
     /// start of every frame, in this thread, where the tree lives (C117).
     api: Option<std::sync::mpsc::Receiver<crate::api::Request>>,
+    /// Control devices (FG controls): physical joysticks + virtual Control tab.
+    control: crate::control::Runtime,
     /// `--click-at`: one synthetic click after the first frame (bench of the
     /// live path, no mouse needed): `(x, y, dx, dy, button)`. A non-zero `dx`/`dy`
     /// turns it into a drag.
@@ -589,11 +568,265 @@ struct App {
     contact_offset: f32,
     /// First frame: the terrain under the camera is logged once (C120).
     ground_logged: bool,
+    /// Last `/autopilot/route-manager/input` value seen (FG reacts to a change).
+    route_input: Option<String>,
+    /// Signature of the plan the mirror was published from (legs, current leg,
+    /// total distance): the tree is written only when it changes.
+    route_mirror: Option<(usize, i32, f64)>,
+    /// Il GPS in modo LEG (LNAV): corso della lega attiva, waypoint, sequenza.
+    gps: fg_route::Gps,
+    /// Numeri delle viste abilitate allo scorrimento `V` (tab View).
+    enabled_views: Vec<i32>,
+    /// Folder of the F3 screenshots (persisted in launcher-memory.json).
+    screenshot_dir: Option<std::path::PathBuf>,
+    /// Set by F3 until the next frame has been drawn and captured.
+    pending_screenshot: bool,
+    /// Live Canvas surfaces (C215): recomposes a texture when a script moves
+    /// an element.
+    canvas_live: crate::canvas_live::CanvasLive,
+    /// Live livery switch (C216).
+    livery_live: crate::livery_live::LiveryLive,
 }
 
 impl App {
     /// Senza FG la regia è Nasal: si fanno avanzare timer e listener e si
     /// rivalutano le animazioni sull'albero aggiornato (come il loop di FG).
+    /// La rotta, una volta per frame: comandi, mirror delle leghe, guida
+    /// (`FGRouteMgr::update`). Senza questo nulla pubblica
+    /// `/autopilot/route-manager/*` e il GPS/autopilota dell'aereo non ha una
+    /// rotta da seguire (A18/R5).
+    fn pump_route(&mut self) {
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        let Some(route) = scene.route.as_mut() else {
+            return;
+        };
+        // FG's `/autopilot/route-manager/input`: a command is acted on when its
+        // value *changes* (the listener in `FGRouteMgr::InputListener`), not every
+        // frame — a repeated `@CLEAR` would otherwise wipe a route being edited.
+        let input = scene
+            .props
+            .get_text(&fg_route::names::input())
+            .map(|t| t.to_string())
+            .filter(|t| !t.is_empty());
+        // FG resolves a typed identifier near the aircraft when the plan has no
+        // departure yet (`FlightPlan::waypointFromString`).
+        let aircraft = fg_route::Guidance::from_tree(&scene.props);
+        if input.is_some() && input != self.route_input {
+            if let Some(text) = &input {
+                if let Err(e) = route.apply_input(
+                    text,
+                    false,
+                    Some(fg_route::waypoint::Geo::new(aircraft.lat, aircraft.lon)),
+                ) {
+                    log::warn!("route-manager: {e}");
+                }
+            }
+        }
+        self.route_input = input;
+
+        // The legs as properties: only when the plan changed (the mirror is N
+        // nodes, and rewriting them every frame would wake every listener).
+        let signature = route
+            .plan()
+            .map(|p| (p.num_legs(), p.current_index(), p.total_distance_nm()))
+            .unwrap_or((0, -1, 0.0));
+        if self.route_mirror != Some(signature) {
+            route.publish_route(&mut scene.props);
+            self.route_mirror = Some(signature);
+            log::debug!(
+                "route-manager: {} leghe, {:.1} nm",
+                signature.0,
+                signature.2
+            );
+        }
+
+        let guidance = fg_route::Guidance::from_tree(&scene.props);
+        route.update(&mut scene.props, &guidance);
+        // What FG's default GPS delegate does on a new active waypoint with an
+        // `AT` restriction (`Nasal/route_manager.nas`).
+        route.publish_target_altitude(&mut scene.props);
+
+        // The built-in GPS in LEG mode (`Instrumentation/gps.cxx`): it publishes
+        // the leg course and the active waypoint for the aircraft's autopilot,
+        // and sequences the plan when the waypoint is passed. `routeActivated` is
+        // FG's trigger for entering LEG mode.
+        if route.is_active() && self.gps.mode == fg_route::GpsMode::Off {
+            self.gps.follow_plan();
+            log::info!("GPS: modo LEG (rotta attiva)");
+        }
+        let here = fg_route::waypoint::Geo::new(guidance.lat, guidance.lon);
+        let fix = self
+            .gps
+            .update(route, here, guidance.magnetic_variation_deg);
+        self.gps.publish(&mut scene.props, route, &fix);
+    }
+
+    /// Integrate the built-in UFO pointer (C222) and keep the model matrix, the
+    /// floating origin and the local frame in step with it.
+    fn pump_ufo(&mut self) {
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        if scene.ufo.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.ufo_last)
+            .as_secs_f64()
+            .clamp(0.0, 0.25);
+        self.ufo_last = now;
+        if dt <= 0.0 {
+            return;
+        }
+        let has = |name: &str| self.ufo_keys.iter().any(|k| k == name);
+        let stopped = has("End");
+        let inputs = if stopped {
+            (0.0, 0.0, 0.0)
+        } else {
+            (
+                (has("ArrowUp") as i32 - has("ArrowDown") as i32) as f64,
+                (has("ArrowRight") as i32 - has("ArrowLeft") as i32) as f64,
+                (has("PageUp") as i32 - has("PageDown") as i32) as f64,
+            )
+        };
+        let origin_ecef = scene.origin_ecef;
+        let ground_ref = scene.ground.as_ref();
+        let ground = |lat: f64, lon: f64| -> Option<f64> {
+            origin_ecef.and_then(|o| ground_ref.and_then(|g| g.geod_height(o, lat, lon)))
+        };
+        let standalone = !scene.has_aircraft;
+        // C227: movement follows the current camera view direction
+        // (model orientation + right-drag look offsets).
+        let ufo_model = scene.ufo_model;
+        let (cur_lat, cur_lon) = match scene.ufo.as_ref() {
+            Some(u) => (u.lat, u.lon),
+            None => return,
+        };
+        let (be, bn, bu) = fg_scene::geo::enu_basis(cur_lat, cur_lon);
+        let east_v = Vec3::new(be[0] as f32, be[1] as f32, be[2] as f32);
+        let north_v = Vec3::new(bn[0] as f32, bn[1] as f32, bn[2] as f32);
+        let up_v = Vec3::new(bu[0] as f32, bu[1] as f32, bu[2] as f32);
+        let mut forward = ufo_model.transform_vector3(Vec3::new(-1.0, 0.0, 0.0));
+        if forward.length_squared() > 1e-8 {
+            forward = forward.normalize();
+        } else {
+            forward = north_v;
+        }
+        if self.look_yaw.abs() > 1e-3 || self.look_pitch.abs() > 1e-3 {
+            let rot_y = Mat4::from_axis_angle(up_v, self.look_yaw.to_radians());
+            let right = forward.cross(up_v).normalize_or_zero();
+            let rot_p = Mat4::from_axis_angle(right, self.look_pitch.to_radians());
+            forward = (rot_p * rot_y)
+                .transform_vector3(forward)
+                .normalize_or_zero();
+        }
+        let fwd_enu = [
+            f64::from(forward.dot(east_v)),
+            f64::from(forward.dot(north_v)),
+            f64::from(forward.dot(up_v)),
+        ];
+        let fh = (fwd_enu[0] * fwd_enu[0] + fwd_enu[1] * fwd_enu[1]).sqrt();
+        let right_enu = if fh > 1e-6 {
+            [fwd_enu[1] / fh, -fwd_enu[0] / fh, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let Some(ufo) = scene.ufo.as_mut() else {
+            return;
+        };
+        ufo.set_view_basis(fwd_enu, right_enu);
+        if stopped {
+            ufo.stop();
+        } else {
+            ufo.set_move_input(inputs.0, inputs.1, inputs.2);
+        }
+        ufo.advance(dt, &mut scene.props, ground);
+        let (lat, lon, alt) = (ufo.lat, ufo.lon, ufo.alt);
+        if !standalone {
+            // Real aircraft loaded: `/position/*`, floating origin, terrain
+            // paging and the aircraft model belong to the aircraft. Just keep
+            // the viewpoint's own matrix relative to the current shift; it is
+            // refreshed again after `poll_fg` in case the shift moved.
+            if let Some(origin) = origin_ecef {
+                let shift = scene.shift.unwrap_or([0.0; 3]);
+                scene.ufo_model = ufo.placement(origin, shift);
+            }
+            return;
+        }
+        if let Some(origin) = origin_ecef {
+            let shift = crate::origin::follow(origin, lat, lon, alt);
+            scene.shift = Some(shift);
+            scene.ufo_model = ufo.placement(origin, shift);
+            // Standalone pointer: the marker *is* the aircraft group.
+            scene.aircraft_model = scene.ufo_model;
+            self.view.center = Some(fg_scene::geo::geod_to_scene_shifted(
+                origin,
+                shift,
+                lat,
+                lon,
+                alt + 2.0,
+            ));
+        }
+        // Terrain and OSM paging follow the pointer too (C178/C220): the ground
+        // clamp must always have the terrain under the pointer, and at up to
+        // 2000 m/s the pointer leaves the initial buckets in seconds.
+        if let Some(world) = scene.world.as_mut()
+            && let Some(renderer) = self.renderer.as_ref()
+            && let Some(merged) = world.follow(lat, lon)
+        {
+            match renderer.upload(&merged) {
+                Ok(gpu) => {
+                    scene.static_scene = Some(gpu);
+                    let frame = LocalFrame::from_geod(Vec3::ZERO, lat, lon);
+                    scene.ground = Some(Ground::new(&merged, frame));
+                    log::info!(
+                        "mondo: terreno ricaricato ({} mesh, {} triangoli)",
+                        merged.meshes.len(),
+                        merged.triangle_count()
+                    );
+                }
+                Err(e) => log::warn!("mondo: upload del nuovo terreno fallito: {e:#}"),
+            }
+            scene.osm_scene = match world.merge_osm() {
+                Some(osm) => match renderer.upload(&osm) {
+                    Ok(gpu) => Some(gpu),
+                    Err(e) => {
+                        log::warn!("osm: upload fallito: {e:#}");
+                        None
+                    }
+                },
+                None => None,
+            };
+        }
+        let (e, n, u) = fg_scene::geo::enu_basis(lat, lon);
+        self.view.enu = Some((
+            Vec3::new(e[0] as f32, e[1] as f32, e[2] as f32),
+            Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32),
+            Vec3::new(u[0] as f32, u[1] as f32, u[2] as f32),
+        ));
+        self.latitude = Some(lat);
+        self.longitude = lon;
+    }
+
+    /// Keep the UFO view matrix in step with the current floating origin after
+    /// `poll_fg` moved it for the aircraft (combined aircraft + UFO mode).
+    fn sync_ufo_model(&mut self) {
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        if !scene.has_aircraft {
+            return;
+        }
+        let (Some(ufo), Some(origin)) = (scene.ufo.as_ref(), scene.origin_ecef) else {
+            return;
+        };
+        let shift = scene.shift.unwrap_or([0.0; 3]);
+        scene.ufo_model = ufo.placement(origin, shift);
+    }
+
     fn pump_nasal(&mut self, dt: f32) {
         let Some(scene) = self.scene.as_mut() else {
             return;
@@ -605,14 +838,26 @@ impl App {
         if scene.replay.is_some() {
             return;
         }
-        let Some(mut nasal) = scene.nasal.take() else {
-            return;
-        };
         // FlightGear's clock, the part the aircraft scripts read every frame
-        // (`sim/time/steady-clock-sec`, `delta-sec`, `elapsed-sec`). Without them
-        // `nil` reached arithmetic in `ab-camera.nas` and the camera sequence —
-        // which the engine start walks through — stood still at status 1.
+        // (`sim/time/steady-clock-sec`, `delta-sec`, `elapsed-sec`), and the UTC
+        // date/time published once per second — the same fields the sun and the
+        // aircraft's clock read. Runs without the Nasal runtime too.
         let now = self.session_start.elapsed().as_secs_f64();
+        // External `/sim/time/gmt` (launcher *Scena* tab / control socket):
+        // re-base the clock at once so the sun, sky and gauges follow.
+        let gmt = scene.props.get_text("/sim/time/gmt").map(|t| t.to_string());
+        if let Some(text) = gmt.as_deref()
+            && text != self.clock_gmt_written
+            && let Some(secs) = crate::clock::parse_iso(text)
+        {
+            let elapsed = now.floor() as i64;
+            if secs - elapsed != self.clock_base {
+                log::info!("orologio: /sim/time/gmt = {text}");
+            }
+            self.clock_base = secs - elapsed;
+            self.clock_gmt_written = text.to_string();
+            self.clock_published = u64::MAX; // publish immediately
+        }
         for (path, value) in [
             ("/sim/time/steady-clock-sec", now),
             ("/sim/time/delta-sec", dt as f64),
@@ -620,6 +865,15 @@ impl App {
         ] {
             scene.props.set(path, fg_props::PropValue::Float(value));
         }
+        if now as u64 != self.clock_published {
+            self.clock_published = now as u64;
+            let lon = self.latitude.map_or(0.0, |_| self.longitude);
+            crate::clock::publish(&mut scene.props, self.clock_base, now, lon);
+            self.clock_gmt_written = crate::clock::iso(self.clock_base + now as i64);
+        }
+        let Some(mut nasal) = scene.nasal.take() else {
+            return;
+        };
         // `ab-camera` (the aircraft's own camera automation) is **the aircraft's
         // script**, like in FG: it is driven by `setlistener` on
         // `…/to/set-position` and a listener on `sim/time/steady-clock-sec`,
@@ -655,11 +909,13 @@ impl App {
         }
         // `/instrumentation/*`: the flight instruments' outputs (altimeter,
         // airspeed, gyros, clock), computed from the FDM state like FG's classes.
-        for (path, value) in self.instruments.update(
-            &scene.props,
+        let lon = self.longitude;
+        let clock_sec = crate::clock::local_seconds_of_day(
+            self.clock_base,
             self.session_start.elapsed().as_secs_f64(),
-            dt as f64,
-        ) {
+            lon,
+        );
+        for (path, value) in self.instruments.update(&scene.props, clock_sec, dt as f64) {
             scene.props.set(path, fg_props::PropValue::Float(value));
         }
         if self.frames == 2 && self.instruments.unpowered() {
@@ -686,7 +942,19 @@ impl App {
         );
         // `/rendering/scene/*`: FG's light, which the aircraft's instruments and
         // interior lights read (ambient, diffuse, specular, chrome, sun angle).
-        let sun = self.view.camera(1.0).sun_dir;
+        // The sun must be in the **local** frame (z = up): the ephemeris
+        // properties are; `scene.light` is in ECEF axes, and `View::camera`
+        // only has a placeholder. Using either directly kept `ambient` at
+        // daytime values all night: the G91's `pl_emission` clamped to 0.01
+        // and its landing/taxi light gates never opened.
+        let sx = scene.props.get_number("/ephemeris/sun/local/x", f64::NAN);
+        let sy = scene.props.get_number("/ephemeris/sun/local/y", f64::NAN);
+        let sz = scene.props.get_number("/ephemeris/sun/local/z", f64::NAN);
+        let sun = if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+            glam::Vec3::new(sx as f32, sy as f32, sz as f32)
+        } else {
+            self.view.camera(1.0).sun_dir
+        };
         for (path, value) in crate::scene_light::SceneColors::from_sun(sun).props() {
             scene
                 .props
@@ -784,28 +1052,25 @@ impl App {
         }
     }
 
-    /// Prossima vista dell'aereo (`V`), come CTRL-V in FG: scrive
-    /// `/sim/current-view/*` nell'albero e riporta le animazioni di conseguenza.
-    fn cycle_view(&mut self) {
+    /// `V` / `Shift+V`: next/previous **enabled** view of the aircraft (the
+    /// View tab selects the subset); writes `/sim/current-view/*`.
+    fn cycle_view(&mut self, direction: i32) {
         let Some(scene) = self.scene.as_mut() else {
             return;
         };
-        if scene.views.is_empty() {
-            log::info!("nessuna vista dell'aereo da ciclare (--view)");
-            return;
-        }
         let current = scene.view.as_ref().map(|v| v.number);
-        let index = current
-            .and_then(|n| scene.views.iter().position(|v| v.number == n))
-            .map(|i| (i + 1) % scene.views.len())
-            .unwrap_or(0);
-        let spec = scene.views[index].clone();
+        let Some((index, total, spec)) =
+            crate::view_camera::next_enabled(&scene.views, &self.enabled_views, current, direction)
+        else {
+            log::info!("nessuna vista abilitata nella tab View");
+            return;
+        };
         fg_assets::views::apply(&spec, &mut scene.props);
         self.view_zoom = 1.0;
         self.look_yaw = 0.0;
         self.look_pitch = 0.0;
         log::info!(
-            "vista {} «{}» ({}): internal={} fov={:.0}°",
+            "vista {} «{}» ({} di {total} abilitate): internal={} fov={:.0}°",
             spec.number,
             spec.name,
             index + 1,
@@ -978,6 +1243,41 @@ impl App {
         let name = picker.targets[target].name.clone();
         let held = match pressed {
             interact::Pressed::None => return false,
+            interact::Pressed::Drag(drag) if button >= 3 => {
+                // Rotellina: uno scatto subito, niente attesa di movimento.
+                let mods = self.mods;
+                let stepped = {
+                    let Some(scene) = self.scene.as_mut() else {
+                        return false;
+                    };
+                    let Some(anim) = scene.anim.as_ref() else {
+                        return false;
+                    };
+                    let Some(driven) = scene.driven.as_ref() else {
+                        return false;
+                    };
+                    let physics = interact::Physics {
+                        fg: scene.replay.as_ref().map(|r| r.sender()),
+                        fdm: scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+                        roots: &scene.fdm_roots,
+                    };
+                    let mut runner =
+                        interact::Runner::new(&mut scene.props, &mut scene.nasal, physics);
+                    interact::wheel_step(
+                        &mut runner,
+                        anim.knobs(),
+                        driven,
+                        drag.knob,
+                        drag.direction,
+                        mods,
+                    )
+                };
+                log::info!("wheel: «{name}» button {button} -> {stepped} scatto");
+                self.set_status(format!(
+                    "wheel «{name}» button {button} -> {stepped} scatto"
+                ));
+                return stepped > 0;
+            }
             interact::Pressed::Drag(drag) => Held::Knob(drag),
             interact::Pressed::Pick { pick } => {
                 let (repeatable, interval) = anim
@@ -996,6 +1296,7 @@ impl App {
             }
         };
         log::info!("press: «{name}» button {button} -> {held:?}");
+        self.set_status(format!("press «{name}» button {button} -> {held:?}"));
         self.held.push((button as u8, held));
         true
     }
@@ -1145,8 +1446,15 @@ impl App {
         if !self.held.is_empty() {
             return; // a held control keeps the cursor it set
         }
+        // Le pose vanno rinfrescate **anche** per l'hover: `press_at` lo faceva
+        // già, l'hover no, e con una visibilità vecchia il bersaglio non
+        // esisteva (nessun cambio di cursore, e la rotellina/il click su un
+        // comando "invisibile" al picker). C178.
+        self.ensure_poses(camera.eye);
         let Some(target) = self.target_at(camera, width, height, pos) else {
             self.set_cursor(None);
+            self.hover_logged = None;
+            self.set_status("nessun comando sotto il cursore");
             return;
         };
         let Some(scene) = self.scene.as_mut() else {
@@ -1165,7 +1473,35 @@ impl App {
         };
         let mut runner = interact::Runner::new(&mut scene.props, &mut scene.nasal, physics);
         let cursor = interact::hover(&mut runner, picker, anim.picks(), anim.knobs(), target, pos);
+        // Cambio di bersaglio sotto il cursore: è la riga che dice se il pick
+        // vede il comando (una manopola senza "hover:" è una manopola che non
+        // esiste per il mouse).
+        if self.hover_logged != Some(target) {
+            self.hover_logged = Some(target);
+            let name = picker
+                .targets
+                .get(target)
+                .map(|t| t.name.clone())
+                .unwrap_or_default();
+            log::info!("hover: «{name}» cursore {cursor:?}");
+            self.set_status(format!(
+                "hover «{name}» cursore {}",
+                cursor.clone().unwrap_or_else(|| "default".into())
+            ));
+        }
         self.set_cursor(cursor);
+    }
+
+    /// Scrive la riga di stato nel titolo della finestra (solo se cambia).
+    fn set_status(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if text == self.status {
+            return;
+        }
+        self.status = text.clone();
+        if let Some(state) = self.state.as_ref() {
+            state.window.set_title(&format!("fgviewer — {text}"));
+        }
     }
 
     fn set_cursor(&mut self, name: Option<String>) {
@@ -1214,7 +1550,11 @@ impl App {
                 &mut self.anim_visible,
             );
         }
-        if let (Some(renderer), Some(gpu)) = (self.renderer.as_ref(), scene.aircraft.as_ref())
+        // No animation plan (built-in UFO pointer): there are no per-mesh poses
+        // to push, and calling update_mesh_state with an empty vector would warn
+        // on every frame.
+        if scene.anim.is_some()
+            && let (Some(renderer), Some(gpu)) = (self.renderer.as_ref(), scene.aircraft.as_ref())
             && let Err(e) = renderer.update_mesh_state(gpu, &self.anim_models)
         {
             log::warn!("interaction: animations not applied: {e}");
@@ -1247,11 +1587,15 @@ impl App {
             filter.apply(&mut snapshot.props, frame_dt);
         }
         let st = snapshot.state;
-        // Floating origin: fissato alla prima posa (l'aereo si muove di pochi
-        // km al massimo, e comunque la precisione resta µm entro qualche km).
-        let shift = *scene.shift.get_or_insert_with(|| {
-            fg_scene::geo::geod_to_scene64(live.origin_ecef, st.lat_deg, st.lon_deg, st.alt_m)
-        });
+        // Floating origin (C97): lo shift **insegue** la posa a ogni frame. Con
+        // una soglia (512 m) il salto era invisibile in rullaggio e uno scatto
+        // ogni 1.5-2 s in volo; congelato alla prima posa, a 10 km l'f32
+        // quantizzava il modello al millimetro e "vibrava" (origin.rs).
+        // Posizione per l'ora locale (`clock::zone_offset_secs`).
+        self.latitude = Some(st.lat_deg);
+        self.longitude = st.lon_deg;
+        let shift = crate::origin::follow(live.origin_ecef, st.lat_deg, st.lon_deg, st.alt_m);
+        scene.shift = Some(shift);
         scene.aircraft_model = fg_scene::geo::placement_matrix(
             live.origin_ecef,
             st.lat_deg,
@@ -1280,10 +1624,43 @@ impl App {
         if live.follow && !self.dragging {
             self.view.yaw = st.heading_deg as f32 + 180.0;
         }
-        scene.light = fgviewer_light(&snapshot.props, st.lat_deg, st.lon_deg);
+        // World paging (`--scenery`): crossing a scenery bucket reloads the
+        // tiles around the aircraft and re-uploads the terrain (C178).
+        if let Some(world) = scene.world.as_mut()
+            && let Some(renderer) = self.renderer.as_ref()
+            && let Some(merged) = world.follow(st.lat_deg, st.lon_deg)
+        {
+            match renderer.upload(&merged) {
+                Ok(gpu) => {
+                    scene.static_scene = Some(gpu);
+                    let frame = LocalFrame::from_geod(Vec3::ZERO, st.lat_deg, st.lon_deg);
+                    scene.ground = Some(Ground::new(&merged, frame));
+                    log::info!(
+                        "mondo: terreno ricaricato ({} mesh, {} triangoli)",
+                        merged.meshes.len(),
+                        merged.triangle_count()
+                    );
+                }
+                Err(e) => log::warn!("mondo: upload del nuovo terreno fallito: {e:#}"),
+            }
+            // OSM layer follows the terrain paging too.
+            scene.osm_scene = match world.merge_osm() {
+                Some(osm) => match renderer.upload(&osm) {
+                    Ok(gpu) => Some(gpu),
+                    Err(e) => {
+                        log::warn!("osm: upload fallito: {e:#}");
+                        None
+                    }
+                },
+                None => None,
+            };
+        }
         // lo snapshot è autorevole: si riversa nell'albero che le animazioni
-        // leggono (una sola sorgente)
+        // leggono (una sola sorgente). Va fatto **prima** della luce: il sole
+        // dipende da `/sim/time/gmt`, che sta nell'albero del viewer (un
+        // `--prop` del launcher) e non necessariamente nello snapshot del FDM.
         fg_assets::prop_bridge::overlay(&mut scene.props, &snapshot.props);
+        scene.light = crate::sun::light_from_tree(&scene.props, st.lat_deg, st.lon_deg);
 
         // Grounding probe (C100): the model origin sits on the FDM reference
         // point (CG); the lowest animated point should be at the FDM's contact
@@ -1434,6 +1811,28 @@ struct WindowState {
 }
 
 impl App {
+    /// Poll physical control devices and write their axes to the tree/FDM.
+    fn pump_controls(&mut self) {
+        if let Some(scene) = self.scene.as_ref() {
+            let down = scene.props.get_bool("/controls/gear/gear-down", false);
+            self.control.set_gear_down(down);
+        }
+        let writes = self.control.poll();
+        if writes.is_empty() {
+            return;
+        }
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        crate::control::apply_writes(
+            &mut scene.props,
+            scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+            &scene.fdm_roots,
+            writes,
+        );
+        self.repose();
+    }
+
     /// Apply the control-socket requests (menus/panels of the launcher).
     ///
     /// This is the "link with the property tree" the panels were missing: a `set`
@@ -1460,17 +1859,52 @@ impl App {
         let mut parts = line.split_whitespace();
         let verb = parts.next().unwrap_or_default();
         match verb {
+            "views" | "view" => crate::view_camera::api_command(
+                verb,
+                &mut parts,
+                &mut self.scene,
+                &mut self.enabled_views,
+                &mut self.view_zoom,
+                &mut self.look_yaw,
+                &mut self.look_pitch,
+            ),
+            "devices" => match self.scene.as_ref() {
+                Some(scene) => self.control.report(&scene.props),
+                None => "error: no model".into(),
+            },
+            "control" => {
+                let rest = parts.collect::<Vec<_>>().join(" ");
+                let writes = match self.control.command(&rest) {
+                    Ok(w) => w,
+                    Err(e) => return format!("error: {e}"),
+                };
+                let Some(scene) = self.scene.as_mut() else {
+                    return "error: no model".into();
+                };
+                crate::control::apply_writes(
+                    &mut scene.props,
+                    scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+                    &scene.fdm_roots,
+                    writes,
+                );
+                self.repose();
+                "ok".into()
+            }
             "set" => {
-                let (Some(path), Some(value)) = (parts.next(), parts.next()) else {
+                let Some(path) = parts.next() else {
                     return "error: use set <path> <value>".into();
                 };
+                // Value = rest of the line (a METAR has spaces), outer quotes stripped.
+                let rest: Vec<&str> = parts.collect();
+                if rest.is_empty() {
+                    return "error: use set <path> <value>".into();
+                }
                 let path = fg_scene::props::normalize_path(path);
                 let Some(scene) = self.scene.as_mut() else {
                     return "error: no model".into();
                 };
                 let ty = scene.props.get(&path).map(|v| v.type_name());
-                // `set p "testo con spazi"`: gli apici sono del comando, non del
-                // valore (è così che la pagina e i menù passano le stringhe).
+                let value = rest.join(" ");
                 let value = value.trim_matches('"');
                 let parsed = coerce_value(value, ty);
                 scene.props.set(&path, parsed.clone());
@@ -1490,6 +1924,16 @@ impl App {
                 }
                 log::info!("api: set {path} = {}", parsed.as_string());
                 "ok".into()
+            }
+            "lights" => {
+                // Debug tab: active aircraft lights with names and drivers.
+                let Some(scene) = self.scene.as_ref() else {
+                    return "error: no model".into();
+                };
+                let Some(live) = scene.anim.as_ref() else {
+                    return "error: no aircraft model".into();
+                };
+                format!("{}\n.", crate::debug_lights::json(live, &scene.props))
             }
             "get" => {
                 let Some(path) = parts.next() else {
@@ -1558,6 +2002,37 @@ impl App {
                 log::info!("api: run {command}");
                 "ok".into()
             }
+            "route" => {
+                // `route <hex>`: a whole route string in **FG's own token
+                // language** (`ABESO@900`, `@CLEAR`, `@ACTIVATE`, …), applied one
+                // token at a time. The line protocol cannot carry one change of
+                // `/autopilot/route-manager/input` per token (the tree keeps only
+                // the last value), and the route manager reacts to a *change*, so
+                // the batch is expanded here — same parser, same order, one frame.
+                let Some(payload) = parts.next() else {
+                    return "error: use route <hex>".into();
+                };
+                let Some(text) = crate::fdm_paths::from_hex(payload) else {
+                    return "error: route: payload non esadecimale".into();
+                };
+                let Some(scene) = self.scene.as_mut() else {
+                    return "error: no model".into();
+                };
+                let Some(route) = scene.route.as_mut() else {
+                    return "error: no route manager".into();
+                };
+                let aircraft = fg_route::Guidance::from_tree(&scene.props);
+                let vicinity = fg_route::waypoint::Geo::new(aircraft.lat, aircraft.lon);
+                let mut applied = 0;
+                for token in text.split_whitespace() {
+                    if let Err(e) = route.apply_input(token, false, Some(vicinity)) {
+                        return format!("error: {e}");
+                    }
+                    applied += 1;
+                }
+                log::info!("api: route, {applied} waypoints");
+                format!("ok {applied}")
+            }
             "eval" => {
                 // `eval <hex>`: a whole Nasal script, spaces and newlines
                 // included. A dialog button is a `nasal` binding and the line
@@ -1595,7 +2070,11 @@ impl ApplicationHandler for App {
         if self.state.is_some() {
             return;
         }
-        let title = "FG renderer 2026 — G91 @ LOWI";
+        let title = if self.scene.as_ref().is_some_and(|s| s.ufo.is_some()) {
+            "FG renderer 2026 — UFO (frecce muovi, PgUp/PgDn su-giù, Fine ferma)"
+        } else {
+            "FG renderer 2026 — G91 @ LOWI"
+        };
         let attrs = Window::default_attributes()
             .with_title(title)
             .with_inner_size(LogicalSize::new(self.width, self.height));
@@ -1662,6 +2141,26 @@ impl ApplicationHandler for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            // Built-in UFO viewpoint (C228): arrows/PageUp/PageDown/End are
+            // tracked here and applied in pump_ufo().
+            WindowEvent::KeyboardInput { event, .. }
+                if self.scene.as_ref().is_some_and(|s| s.ufo.is_some())
+                    && ufo_key(&event.logical_key).is_some()
+                    && !self.ctrl
+                    && !self.mods.shift =>
+            {
+                let key = ufo_key(&event.logical_key).unwrap_or_default();
+                match event.state {
+                    ElementState::Pressed => {
+                        if !self.ufo_keys.iter().any(|k| k == key) {
+                            self.ufo_keys.push(key.to_string());
+                        }
+                    }
+                    ElementState::Released => {
+                        self.ufo_keys.retain(|k| k != key);
+                    }
+                }
+            }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     state.config.width = size.width;
@@ -1674,7 +2173,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let renderer = self.renderer.as_ref().expect("renderer");
+                let renderer = self.renderer.as_mut().expect("renderer");
                 let scene = self.scene.as_ref().expect("scene");
                 // Intervallo fra frame consecutivi: è il numero che si legge
                 // accanto agli fps (`frame N ms`).
@@ -1703,10 +2202,17 @@ impl ApplicationHandler for App {
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let aspect = state.config.width as f32 / state.config.height as f32;
+                let camera_model = if scene.ufo.is_some()
+                    && (!scene.has_aircraft || scene.view.as_ref().is_some_and(|v| v.number == 0))
+                {
+                    scene.ufo_model
+                } else {
+                    scene.aircraft_model
+                };
                 let mut camera = match (&scene.view, self.view.enu) {
                     (Some(spec), Some((_, _, up))) => aircraft_camera(
                         spec,
-                        scene.aircraft_model,
+                        camera_model,
                         scene.model_center,
                         scene.model_radius,
                         up,
@@ -1718,8 +2224,21 @@ impl ApplicationHandler for App {
                     _ => self.view.camera(aspect),
                 };
                 if let Some(dir) = scene.light {
+                    // `light_dir` is the direction the light *travels*; the sky
+                    // pass wants the direction *to* the sun, and derives both the
+                    // gradient and the `zenith.w` sun factor from it. Without this
+                    // the sky and the ambient stayed at the value the window
+                    // opened with, so a night time never showed (C171d).
                     camera.light_dir = dir;
+                    camera.sun_dir = -dir;
                 }
+                if let Some((dir, illum, phase)) = scene.moon {
+                    camera.moon_dir = dir;
+                    camera.moon_illumination = illum;
+                    camera.moon_phase = phase;
+                }
+                camera.fog_density = crate::weather::density_from_tree(&scene.props);
+                camera.night_light = crate::scene_light::night_light(&scene.props);
                 // C122: il punto di vista si sposta con CTRL+frecce, e lo fa
                 // muovendo `/sim/current-view/{x,y,z}-offset-m` (le stesse tre
                 // proprietà che FG lega a `View::getAdjust*Offset_m`). Qui si
@@ -1758,22 +2277,25 @@ impl ApplicationHandler for App {
                     keep_passes(&camera, &mut moved);
                     camera = moved;
                 }
-                if let Some(fov) = view_adjust.fov_deg
-                    && (fov - camera.fov_deg).abs() > 1e-3
-                {
-                    // Lo zoom è il campo visivo di FG: si ricostruisce la
-                    // proiezione con lo stesso occhio e la stessa direzione.
-                    let mut zoomed = fg_render::Camera::look_dir(
-                        camera.eye,
-                        camera.forward,
-                        camera.up,
-                        fov,
-                        camera.aspect,
-                        camera.near,
-                        camera.far,
-                    );
-                    keep_passes(&camera, &mut zoomed);
-                    camera = zoomed;
+                if let Some(fov) = view_adjust.fov_deg {
+                    // `/sim/current-view/field-of-view` is the view's base FOV;
+                    // the mouse/keyboard zoom is `view_zoom` (camera already
+                    // built with base / zoom). Re-applying the raw property here
+                    // cancelled every zoom (C204).
+                    let target = (fov / self.view_zoom.max(0.01)).clamp(3.0, 120.0);
+                    if (target - camera.fov_deg).abs() > 1e-3 {
+                        let mut zoomed = fg_render::Camera::look_dir(
+                            camera.eye,
+                            camera.forward,
+                            camera.up,
+                            target,
+                            camera.aspect,
+                            camera.near,
+                            camera.far,
+                        );
+                        keep_passes(&camera, &mut zoomed);
+                        camera = zoomed;
+                    }
                 }
                 let adjust = view_adjust.offset;
                 if adjust != self.pan_logged {
@@ -1820,19 +2342,109 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
+                // Aircraft lights: the same list the offscreen path uses, read
+                // from the live tree every frame (drivers: FDM/Nasal/launcher).
+                if let Some(live_model) = scene.anim.as_ref() {
+                    let lights = crate::scene_light::aircraft_lights(live_model, &scene.props, 1.0);
+                    let eye_model = scene.aircraft_model.inverse().transform_point3(camera.eye);
+                    renderer.set_lights(&lights, Some(eye_model), scene.aircraft_model);
+                }
                 let shift_m = scene.shift_matrix();
                 let mut groups: Vec<DrawGroup<'_>> = Vec::new();
                 if let Some(s) = &scene.static_scene {
                     groups.push(DrawGroup::new(s, shift_m));
+                }
+                if let Some(s) = &scene.osm_scene {
+                    groups.push(DrawGroup::new(s, shift_m));
+                }
+                // C232: airport lights (3D fixtures): day/night gate, PAPI
+                // red/white from the viewer, REIL flash.
+                if let (Some(gpu), Some(meta)) = (&scene.airport_lights, &scene.airport_lights_meta)
+                {
+                    let gate = crate::airport_lights::light_gate(&camera, &scene.props);
+                    let viewer = if let Some(u) = scene.ufo.as_ref() {
+                        Some((u.lat, u.lon, u.alt))
+                    } else {
+                        scene.geod.map(|(lat, lon)| {
+                            (
+                                lat,
+                                lon,
+                                scene.props.get_number("/position/altitude-ft", 0.0) * 0.3048,
+                            )
+                        })
+                    };
+                    let shift = scene.shift.unwrap_or([0.0; 3]);
+                    let eye_scene = [
+                        camera.eye.x + shift[0] as f32,
+                        camera.eye.y + shift[1] as f32,
+                        camera.eye.z + shift[2] as f32,
+                    ];
+                    let min_angle =
+                        crate::airport_lights::min_light_angle(state.config.height, camera.fov_deg);
+                    let distance_reduction =
+                        crate::airport_lights::distance_reduction_from_tree(&scene.props);
+                    let angles = crate::airport_lights::angles_from_tree(&scene.props);
+                    let poses = meta.poses_with_settings(
+                        gate,
+                        viewer,
+                        self.session_start.elapsed().as_secs_f32(),
+                        Some(eye_scene),
+                        min_angle,
+                        distance_reduction,
+                        &angles,
+                    );
+                    let _ = renderer.update_mesh_state(gpu, &poses);
+                    groups.push(DrawGroup::new(gpu, shift_m));
                 }
                 if let Some(s) = &scene.aircraft {
                     groups.push(DrawGroup::new(s, scene.aircraft_model));
                 }
                 // Click rays are cast with the camera that produced this frame.
                 state.last_camera = Some(camera);
+                renderer.set_exposure(crate::scene_light::exposure_ev(&scene.props));
+                crate::visible::dump_if_due(&groups, &camera);
                 let cb = renderer.render_to_view(&view, &state.tonemap, &groups, &camera);
                 renderer.queue.submit(Some(cb));
+                // FG's HUD: a pass over the frame (`/sim/hud/visibility[1]`).
+                let target = HudTarget {
+                    view: &view,
+                    format: state.config.format,
+                    size: (state.config.width, state.config.height),
+                };
+                crate::hud::draw(renderer, target, &scene.hud, &scene.props);
                 renderer.queue.present(frame);
+
+                if self.pending_screenshot {
+                    self.pending_screenshot = false;
+                    let shot = self.screenshot_dir.clone().map(|dir| {
+                        let hud = scene.hud.frame(&scene.props);
+                        let empty = fg_render::hud::Hud::default();
+                        crate::screenshot::capture(
+                            renderer,
+                            &groups,
+                            &camera,
+                            hud.as_deref().unwrap_or(&empty),
+                            &dir,
+                        )
+                    });
+                    match shot {
+                        Some(Ok(path)) => {
+                            log::info!("screenshot: {}", path.display());
+                            self.status = format!("screenshot: {}", path.display());
+                            state
+                                .window
+                                .set_title(&format!("fgviewer — {}", self.status));
+                        }
+                        Some(Err(e)) => {
+                            log::warn!("screenshot: {e:#}");
+                            self.status = format!("screenshot failed: {e}");
+                            state
+                                .window
+                                .set_title(&format!("fgviewer — {}", self.status));
+                        }
+                        None => {}
+                    }
+                }
 
                 // Window frame rate (GPU throttled by the FIFO present mode).
                 self.frames += 1;
@@ -1938,6 +2550,9 @@ impl ApplicationHandler for App {
                 // vista** (anche interna), come il mouse-look di FG (C82).
                 if matches!(button, MouseButton::Left | MouseButton::Right) {
                     self.dragging = button_state == ElementState::Pressed;
+                    if matches!(button, MouseButton::Right) {
+                        self.right_held = self.dragging;
+                    }
                     if !self.dragging {
                         self.last_cursor = None;
                     }
@@ -1996,36 +2611,55 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
                 };
-                // FG sends a wheel turn to the picks as button 3 (up) or 4
-                // (down), press and release in the same event: a knob steps.
-                if d.abs() > 0.0
-                    && let (Some(camera), Some(pos)) = (
-                        self.state.as_ref().and_then(|s| s.last_camera),
-                        self.last_cursor,
-                    )
-                {
-                    let (w, h) = self
-                        .state
-                        .as_ref()
-                        .map(|s| (s.config.width, s.config.height))
-                        .unwrap_or((0, 0));
-                    let button = if d > 0.0 { 3 } else { 4 };
-                    if self.press_at(camera, w, h, button, pos) {
-                        self.release_at(button as u8);
-                        return; // the knob consumed the wheel: no camera zoom
+                if d.abs() > 0.0 {
+                    let (has_view, external) = match self.scene.as_ref() {
+                        Some(s) => (
+                            s.view.is_some(),
+                            s.view.as_ref().is_none_or(|v| !v.internal),
+                        ),
+                        None => (false, true),
+                    };
+                    // The wheel first asks the **control under the cursor** (FG
+                    // sends wheel-up/down as buttons 3/4: a knob steps once);
+                    // an unconsumed turn zooms in the external views and with
+                    // CTRL in every view (C214).
+                    let mut control_took_it = false;
+                    if !self.ctrl
+                        && self.held.is_empty()
+                        && !self.dragging
+                        && !self.right_held
+                        && let (Some(camera), Some(pos)) = (
+                            self.state.as_ref().and_then(|s| s.last_camera),
+                            self.last_cursor,
+                        )
+                    {
+                        let (w, h) = self
+                            .state
+                            .as_ref()
+                            .map(|s| (s.config.width, s.config.height))
+                            .unwrap_or((0, 0));
+                        let button = if d > 0.0 { 3 } else { 4 };
+                        if self.press_at(camera, w, h, button, pos) {
+                            self.release_at(button as u8);
+                            control_took_it = true;
+                        }
                     }
-                }
-                // Con una vista attiva la rotellina fa **zoom sullo sguardo**
-                // (fov diviso per lo zoom, come il campo visivo di FG).
-                let has_view = self
-                    .scene
-                    .as_ref()
-                    .map(|s| s.view.is_some())
-                    .unwrap_or(false);
-                if has_view {
-                    self.view_zoom = (self.view_zoom * (1.0 + d * 0.15)).clamp(0.2, 12.0);
-                } else {
-                    self.view.zoom = (self.view.zoom * (1.0 - d * 0.1)).clamp(0.1, 20.0);
+                    if wheel_zooms(self.ctrl, external, control_took_it) {
+                        if has_view {
+                            self.view_zoom = (self.view_zoom * (1.0 + d * 0.15)).clamp(0.2, 12.0);
+                        } else {
+                            self.view.zoom = (self.view.zoom * (1.0 - d * 0.1)).clamp(0.1, 20.0);
+                        }
+                        log::debug!(
+                            "zoom: rotellina{} → {:.2}",
+                            if self.ctrl { " (CTRL)" } else { " (esterna)" },
+                            if has_view {
+                                self.view_zoom
+                            } else {
+                                self.view.zoom
+                            }
+                        );
+                    }
                 }
             }
             // I modificatori si leggono anche dai tasti stessi: se CTRL o SHIFT
@@ -2064,6 +2698,27 @@ impl ApplicationHandler for App {
             {
                 self.pan_view(&event.logical_key);
             }
+            // Zoom da tastiera: `+`/`=` avvicina, `-` allontana. Esiste perché
+            // la rotellina può essere presa dal window manager o dal comando
+            // sotto il cursore, e lo zoom deve restare raggiungibile sempre.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && matches!(letter_key(&event.logical_key), Some('+' | '=' | '-')) =>
+            {
+                let zoom_in = letter_key(&event.logical_key) != Some('-');
+                let k = if zoom_in { 1.0 / 0.85 } else { 0.85 };
+                let has_view = self
+                    .scene
+                    .as_ref()
+                    .map(|s| s.view.is_some())
+                    .unwrap_or(false);
+                if has_view {
+                    self.view_zoom = (self.view_zoom * k).clamp(0.2, 12.0);
+                } else {
+                    self.view.zoom = (self.view.zoom * (2.0 - k)).clamp(0.1, 20.0);
+                }
+                log::debug!("zoom: tastiera → {:.2}", self.view_zoom);
+            }
             // `Esc` = torna alla vista principale (non chiude: per uscire si
             // chiude la finestra o si preme `Q`) (C87).
             WindowEvent::KeyboardInput { event, .. }
@@ -2080,13 +2735,35 @@ impl ApplicationHandler for App {
             {
                 event_loop.exit();
             }
-            // `V` / **`CTRL+V`** = prossima vista dell'aereo (CTRL+V di FG);
-            // `Shift+V` = precedente.
+            // `V` = prossima vista abilitata (Shift+V = precedente);
+            // `CTRL+V` = torna alla vista iniziale (pilota), come richiesto.
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
                     && letter_key(&event.logical_key) == Some('v') =>
             {
-                self.cycle_view();
+                let ctrl_v = self.ctrl
+                    || matches!(
+                        &event.logical_key,
+                        winit::keyboard::Key::Character(t) if t.as_ref() == "\u{16}"
+                    );
+                if ctrl_v {
+                    self.reset_view();
+                } else {
+                    self.cycle_view(if self.mods.shift { -1 } else { 1 });
+                }
+            }
+            // `F3` saves a screenshot of the frame; `Shift+F3` asks for a new
+            // folder (stored in launcher-memory.json).
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && event.logical_key
+                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::F3) =>
+            {
+                let ask = self.mods.shift;
+                if crate::screenshot::ensure_dir(&mut self.screenshot_dir, ask).is_some() {
+                    self.pending_screenshot = true;
+                    state.window.request_redraw();
+                }
             }
             // Ogni altro tasto a livello trace: se un comando "non funziona",
             // questo dice se l'evento arriva e con quali modificatori. Ultimo,
@@ -2108,32 +2785,53 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         self.pump_api();
+        self.pump_controls();
+        self.pump_ufo();
         let dt = self
             .last_snapshot
             .map_or(0.0, |t| t.elapsed().as_secs_f32());
         self.poll_fg();
+        self.sync_ufo_model();
+        self.pump_route();
         self.pump_nasal(dt);
+        crate::osm_live::sync(&mut self.scene, self.renderer.as_ref());
+        // C233: follow the aircraft to another airport's lighting.
+        let light_at = self.scene.as_ref().and_then(|s| {
+            if let Some(u) = s.ufo.as_ref() {
+                Some((u.lat, u.lon))
+            } else {
+                self.latitude.map(|lat| (lat, self.longitude))
+            }
+        });
+        if let (Some(renderer), Some(scene)) = (self.renderer.as_ref(), self.scene.as_mut()) {
+            crate::airport_lights::refresh_around(scene, renderer, light_at);
+        }
+        self.canvas_live
+            .update(&mut self.scene, self.renderer.as_ref());
+        self.livery_live
+            .update(&mut self.scene, self.renderer.as_ref());
+        // Sun from `/sim/time/gmt` (or `/ephemeris/sun/local`): changing the
+        // time live must move the light; when no live FDM fixes the position,
+        // the window keeps the geodetic position it was opened with.
+        if let Some(scene) = self.scene.as_mut()
+            && scene.replay.is_none()
+        {
+            let geo = self
+                .latitude
+                .map(|lat| (lat, self.longitude))
+                .or(scene.geod);
+            if let Some((lat, lon)) = geo {
+                crate::sun::publish_ephemeris(&mut scene.props, lat, lon);
+                scene.light = crate::sun::light_from_tree(&scene.props, lat, lon).or(scene.light);
+                scene.moon = crate::sun::moon_from_tree(&scene.props, lat, lon);
+            }
+        }
         // Repeats of a held control (knob and `<repeatable>` picks).
         self.update_held(f64::from(dt));
         if let Some(s) = &self.state {
             s.window.request_redraw();
         }
     }
-}
-
-/// Direction from the sun, in scene coordinates (see `fgviewer::sun_light_dir`).
-fn fgviewer_light(props: &fg_scene::props::PropMap, lat_deg: f64, lon_deg: f64) -> Option<Vec3> {
-    use fg_scene::props::get_number;
-    let x = get_number(props, "/ephemeris/sun/local/x", f64::NAN);
-    let y = get_number(props, "/ephemeris/sun/local/y", f64::NAN);
-    let z = get_number(props, "/ephemeris/sun/local/z", f64::NAN);
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        return None;
-    }
-    let (e, n, u) = fg_scene::geo::enu_basis(lat_deg, lon_deg);
-    let vec = |b: [f64; 3], k: f64| Vec3::new(b[0] as f32, b[1] as f32, b[2] as f32) * k as f32;
-    let to_sun = (vec(n, x) + vec(e, y) + vec(u, z)).normalize_or(Vec3::Y);
-    Some(-to_sun)
 }
 
 #[cfg(test)]
@@ -2161,11 +2859,9 @@ mod tests {
             casts_shadow: false,
             wrap: true,
             double_sided: false,
+            night_color: Vec::new(),
         });
-        Ground {
-            scene,
-            frame: LocalFrame::identity(Vec3::ZERO),
-        }
+        Ground::new(&scene, LocalFrame::identity(Vec3::ZERO))
     }
 
     /// The G91's cockpit view, as the aircraft declares it (`G91-views.xml`,
@@ -2184,6 +2880,131 @@ mod tests {
             far_m: 120_000.0,
             ..Default::default()
         }
+    }
+
+    /// Vista esterna (chase): fuori dal cockpit.
+    fn chase_view() -> fg_assets::views::ViewSpec {
+        fg_assets::views::ViewSpec {
+            number: 2,
+            name: "Chase".into(),
+            kind: "lookat".into(),
+            internal: false,
+            from_model: false,
+            fov_deg: 55.0,
+            ..Default::default()
+        }
+    }
+
+    /// C176: in una vista **esterna** il trascinamento deve orbitare attorno
+    /// all'aereo. Prima il `look_*` finiva in `forward`, che per una vista
+    /// esterna non si usa (la camera è `look_at(eye, target)`), quindi trascinare
+    /// non faceva niente.
+    #[test]
+    fn dragging_in_an_external_view_orbits_the_aircraft() {
+        let spec = chase_view();
+        let base = aircraft_camera(
+            &spec,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            3.0,
+            Vec3::Z,
+            1.6,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let turned = aircraft_camera(
+            &spec,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            3.0,
+            Vec3::Z,
+            1.6,
+            60.0,
+            0.0,
+            1.0,
+        );
+        let target = |c: &Camera| c.eye + c.forward * (c.eye - base_target(&base)).length();
+        let d_base = base.eye.length();
+        let d_turned = turned.eye.length();
+        assert!(
+            (d_base - d_turned).abs() < 1e-2,
+            "stessa distanza: {d_base} vs {d_turned}"
+        );
+        assert!(
+            (turned.eye - base.eye).length() > 1.0,
+            "l'occhio si è mosso: {:?}",
+            turned.eye
+        );
+        let _ = target;
+        // e la mira resta sull'aereo
+        assert!((turned.forward.dot(-turned.eye.normalize()) - 1.0).abs() < 1e-3);
+        // C179: la vista esterna deve vedere il mondo, non fermarsi a ~2 km.
+        assert!(base.far >= 100_000.0, "far esterno {}", base.far);
+    }
+
+    fn base_target(camera: &Camera) -> Vec3 {
+        camera.eye + camera.forward * 20.0
+    }
+
+    /// C176: la rotellina è lo zoom, cioè il **campo visivo** della vista.
+    #[test]
+    fn the_wheel_zooms_the_field_of_view_of_a_view() {
+        let spec = chase_view();
+        let plain = aircraft_camera(
+            &spec,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            3.0,
+            Vec3::Z,
+            1.6,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let zoomed = aircraft_camera(
+            &spec,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            3.0,
+            Vec3::Z,
+            1.6,
+            0.0,
+            0.0,
+            2.0,
+        );
+        assert!(
+            (plain.fov_deg - 55.0).abs() < 1e-3,
+            "fov {:?}",
+            plain.fov_deg
+        );
+        assert!(
+            (zoomed.fov_deg - 27.5).abs() < 1e-2,
+            "rotellina a 2x → metà campo: {:?}",
+            zoomed.fov_deg
+        );
+    }
+
+    #[test]
+    fn the_wheel_zooms_in_external_views_even_without_ctrl() {
+        // C214: CTRL+wheel zooms everywhere; without CTRL a control under the
+        // cursor keeps the turn, but in external views an unconsumed turn
+        // zooms like FG (and works when the window has no keyboard focus).
+        assert!(wheel_zooms(true, true, false));
+        assert!(wheel_zooms(true, false, false));
+        assert!(wheel_zooms(true, false, true), "CTRL beats the control");
+        assert!(
+            !wheel_zooms(false, false, false),
+            "cockpit: plain wheel does not zoom"
+        );
+        assert!(
+            !wheel_zooms(false, true, true),
+            "the control took the wheel"
+        );
+        assert!(
+            wheel_zooms(false, true, false),
+            "external: unconsumed turn zooms"
+        );
     }
 
     #[test]

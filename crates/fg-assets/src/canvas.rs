@@ -233,31 +233,150 @@ fn last_background(text: &str) -> Option<[f32; 4]> {
     last
 }
 
-/// Compone il PNG della Canvas (sfondo + immagini scalate/traslate) e lo
-/// restituisce dal percorso indicato. `root` è la cartella dell'aereo.
-pub fn compose(
-    root: &Path,
-    cache_dir: &Path,
-    placement: &CanvasPlacement,
-) -> anyhow::Result<std::path::PathBuf> {
+impl CanvasPlacement {
+    /// Fingerprint of everything that changes the painted image: two equal
+    /// fingerprints mean the texture does not have to be recomposed (C215).
+    pub fn fingerprint(&self) -> u64 {
+        let [w, h] = self.size;
+        let mut key = format!("{:?}|{:?}|{w}x{h}", self.object, self.background);
+        for layer in &self.layers {
+            key.push_str(&format!(
+                "|{}:{:?}:{:?}",
+                layer.file, layer.translation, layer.size
+            ));
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for b in key.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+}
+
+/// Use the **static** placement list as the set of Canvas surfaces this
+/// renderer paints (C96), replacing each entry's state with the live Canvas
+/// recorded by the Nasal host when a canvas is placed on the same object
+/// (C215). Surfaces we do not paint that way (the livery canvases, handled
+/// natively by `livery`) never touch the aircraft meshes.
+pub fn apply_live_state(
+    placements: &mut [CanvasPlacement],
+    canvases: &[crate::nasal_host::CanvasRecord],
+) {
+    for placement in placements.iter_mut() {
+        let Some(canvas) = canvases
+            .iter()
+            .find(|c| c.placements.iter().any(|o| o == &placement.object))
+        else {
+            continue;
+        };
+        let layers = live_layers(canvas);
+        if !layers.is_empty() {
+            placement.layers = layers;
+        }
+        placement.background = canvas.background;
+        if canvas.size[0] > 0 && canvas.size[1] > 0 {
+            placement.size = canvas.size;
+        }
+    }
+}
+
+/// Placements from the **live** Canvas state the Nasal host recorded while the
+/// aircraft's scripts ran (C215): this is how a Canvas surface becomes a
+/// texture the renderer can paint, and how it moves when the script calls
+/// `setTranslation` (the SFOM-83A reticle follows the view offset).
+pub fn placements_from_canvases(
+    canvases: &[crate::nasal_host::CanvasRecord],
+) -> Vec<CanvasPlacement> {
+    let mut out: Vec<CanvasPlacement> = Vec::new();
+    for canvas in canvases {
+        if canvas.placements.is_empty() {
+            continue;
+        }
+        let layers = live_layers(canvas);
+        for object in &canvas.placements {
+            let placement = CanvasPlacement {
+                object: object.clone(),
+                background: canvas.background,
+                size: if canvas.size[0] > 0 && canvas.size[1] > 0 {
+                    canvas.size
+                } else {
+                    [512, 512]
+                },
+                layers: layers.clone(),
+            };
+            match out.iter_mut().find(|p| &p.object == object) {
+                Some(existing) => *existing = placement,
+                None => out.push(placement),
+            }
+        }
+    }
+    out.sort_by(|a, b| a.object.cmp(&b.object));
+    out
+}
+
+/// Image elements of a live canvas with their absolute translation (group
+/// translations accumulated, hidden ancestors skipped).
+fn live_layers(canvas: &crate::nasal_host::CanvasRecord) -> Vec<CanvasLayer> {
+    let mut out = Vec::new();
+    for (index, el) in canvas.elements.iter().enumerate() {
+        if el.kind != "image" || !el.visible {
+            continue;
+        }
+        let Some(file) = el.file.as_deref() else {
+            continue;
+        };
+        let (offset, visible) = ancestor_offset(canvas, index);
+        if !visible {
+            continue;
+        }
+        let scale = [
+            if el.scale[0] > 0.0 { el.scale[0] } else { 1.0 },
+            if el.scale[1] > 0.0 { el.scale[1] } else { 1.0 },
+        ];
+        let size = if el.size[0] > 0.0 && el.size[1] > 0.0 {
+            [el.size[0] * scale[0], el.size[1] * scale[1]]
+        } else {
+            [canvas.size[0] as f32, canvas.size[1] as f32]
+        };
+        out.push(CanvasLayer {
+            file: file.to_string(),
+            translation: [el.translation[0] + offset[0], el.translation[1] + offset[1]],
+            size,
+        });
+    }
+    out
+}
+
+fn ancestor_offset(canvas: &crate::nasal_host::CanvasRecord, index: usize) -> ([f32; 2], bool) {
+    let mut t = [0.0f32, 0.0];
+    let mut visible = true;
+    let mut cur = canvas.elements.get(index).and_then(|e| e.parent);
+    let mut guard = 0;
+    while let Some(parent) = cur {
+        guard += 1;
+        if guard > 32 {
+            break;
+        }
+        let Some(el) = canvas.elements.get(parent) else {
+            break;
+        };
+        if !el.visible {
+            visible = false;
+        }
+        t[0] += el.translation[0];
+        t[1] += el.translation[1];
+        cur = el.parent;
+    }
+    (t, visible)
+}
+
+/// Dipinge il contenuto di una Canvas (sfondo + immagini scalate/traslate) in
+/// memoria: è il passo che serve sia al PNG in cache del caricamento sia
+/// all'aggiornamento live della texture (C215).
+pub fn render_image(root: &Path, placement: &CanvasPlacement) -> image::RgbaImage {
     let [w, h] = placement.size;
     let bg = placement.background;
-    let mut key = format!("{:?}|{:?}|{w}x{h}", placement.object, bg);
-    for layer in &placement.layers {
-        key.push_str(&format!(
-            "|{}:{:?}:{:?}",
-            layer.file, layer.translation, layer.size
-        ));
-    }
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for b in key.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let out = cache_dir.join(format!("{hash:016x}.png"));
-    if out.is_file() {
-        return Ok(out);
-    }
     let mut canvas = image::RgbaImage::from_pixel(
         w.max(1),
         h.max(1),
@@ -300,6 +419,21 @@ pub fn compose(
             ]);
         }
     }
+    canvas
+}
+
+/// Compone il PNG della Canvas (sfondo + immagini scalate/traslate) e lo
+/// restituisce dal percorso indicato. `root` è la cartella dell'aereo.
+pub fn compose(
+    root: &Path,
+    cache_dir: &Path,
+    placement: &CanvasPlacement,
+) -> anyhow::Result<std::path::PathBuf> {
+    let out = cache_dir.join(format!("{:016x}.png", placement.fingerprint()));
+    if out.is_file() {
+        return Ok(out);
+    }
+    let canvas = render_image(root, placement);
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -309,8 +443,8 @@ pub fn compose(
     log::info!(
         "canvas: {} ({}x{}, {} livelli) per l'oggetto {}",
         out.display(),
-        w,
-        h,
+        placement.size[0],
+        placement.size[1],
         placement.layers.len(),
         placement.object
     );
@@ -377,5 +511,58 @@ mod tests {
         assert_eq!(collimator.layers[0].size, [384.0, 384.0]);
         assert_eq!(collimator.layers[0].translation, [0.0, 0.0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_canvas_state_becomes_layers_and_tracks_translation() {
+        // C215: the Canvas records kept by the Nasal host are the input of the
+        // texture; moving an element (SFOM reticle) changes the fingerprint.
+        // Also pins the Canvas/Element index handling: a second canvas must
+        // keep its own elements (it used to land in the first one).
+        let mut rt = crate::nasal_host::NasalRuntime::new(Vec::new());
+        rt.run_source(
+            r#"var c = canvas.new({"name": "SFOM", "size": [512, 512]});
+               c.addPlacement({"node": "Collimator_glass_TargetDOWN"});
+               c.setColorBackground(0.0, 0.1, 0.0, 0.2);
+               var g = c.createGroup();
+               var img = g.createChild("image")
+                   .setFile("Aircraft/X/Cross.png")
+                   .setTranslation(10, 20)
+                   .setSize(100, 100);
+               props.dump(c._node);
+               var other = canvas.new({"name": "Livery", "size": [64, 64]});
+               other.addPlacement({"node": "Fuselage"});
+               var g2 = other.createGroup();
+               g2.createChild("image").setFile("Aircraft/X/Livery.png")
+                   .setTranslation(0, 0).setSize(64, 64);"#,
+            "canvas.nas",
+        );
+        assert!(rt.errors.is_empty(), "errori: {:?}", rt.errors);
+        let records = rt.canvases();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].elements.len(), 2, "SFOM: gruppo + immagine");
+        assert_eq!(
+            records[1].elements.len(),
+            2,
+            "la seconda canvas tiene i propri elementi"
+        );
+        let mut placements = vec![CanvasPlacement {
+            object: "Collimator_glass_TargetDOWN".into(),
+            background: [0.0; 4],
+            size: [512, 512],
+            layers: Vec::new(),
+        }];
+        apply_live_state(&mut placements, &records);
+        let p = &placements[0];
+        assert_eq!(p.layers.len(), 1);
+        assert_eq!(p.layers[0].file, "Aircraft/X/Cross.png");
+        assert_eq!(p.layers[0].translation, [10.0, 20.0]);
+        assert_eq!(p.layers[0].size, [100.0, 100.0]);
+        let before = p.fingerprint();
+        let mut moved_records = records.clone();
+        moved_records[0].elements[1].translation = [67.0, 0.0];
+        let moved = placements_from_canvases(&moved_records);
+        assert_ne!(before, moved[0].fingerprint());
+        assert_eq!(moved[0].layers[0].translation, [67.0, 0.0]);
     }
 }

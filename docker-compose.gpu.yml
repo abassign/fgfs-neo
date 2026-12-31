@@ -1,0 +1,16 @@
+# GPU override for the local AI service (Ollama).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+# Requires a GPU visible to the container runtime:
+#   - Windows/macOS: Docker Desktop with WSL2 GPU support (NVIDIA driver on
+#     Windows; Docker Desktop does not expose a GPU to Linux containers on macOS,
+#     so there the model runs on CPU);
+#   - Linux: NVIDIA driver + NVIDIA Container Toolkit
+#     <https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html>.
+#
+# The install scripts add this file automatically when an NVIDIA GPU with at
+# least 8 GB of VRAM is detected.
+services:
+  ai:
+    gpus: all

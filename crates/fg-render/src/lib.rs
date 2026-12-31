@@ -2,7 +2,6 @@
 //! texture. This is the seed of the 2026 renderer; the public API is kept
 //! small so the backend (wgpu/ash) can evolve without touching asset code.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -13,17 +12,40 @@ use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
+pub mod bloom;
 pub mod dds;
+
+mod texture;
+
+pub mod hud;
+
+mod lights;
+mod sky;
+
+pub mod taa;
 
 const SHADER: &str = include_str!("../../../shaders/scene.wgsl");
 const TONEMAP_SHADER: &str = include_str!("../../../shaders/tonemap.wgsl");
 const SKY_SHADER: &str = include_str!("../../../shaders/sky.wgsl");
-const TAA_SHADER: &str = include_str!("../../../shaders/taa.wgsl");
 /// TAA blend weight for the current frame (1 - history weight).
 const TAA_BLEND: f32 = 0.15;
+/// Camera motion, in pixels, above which the TAA history is dropped.
+///
+/// The accumulation has **no reprojection**: the history is sampled at the same
+/// UV, so while the camera moves the history is stale by the per-frame
+/// displacement. Measured on the G91 cockpit (`fgviewer --move-per-frame
+/// 0.02,0,0`, panel 0.6 m away): a 0.24 m crawl left 4.16% of the pixels more
+/// than 20 levels away from the sharp render, against 0.63% when still, and the
+/// engraved panel layers (0.55 mm apart) ended up blended into each other —
+/// the "mixing" seen while taxiing. Variance clipping cannot help: the 3x3
+/// window already contains both layers, so the stale history passes the clamp.
+/// Above one pixel of motion the current frame wins (aliasing is invisible in
+/// motion, ghosting is not); the threshold is one pixel of displacement of the
+/// geometry right in front of the eye.
+const TAA_MOTION_GATE_PX: f32 = 1.0;
 
 /// HDR render target format (linear radiance) and MSAA sample count.
-const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float; // MSAA 4x
 const MSAA_SAMPLES: u32 = 4;
 /// Shadow cascades and shadow map resolution.
 const SHADOW_CASCADES: usize = 3;
@@ -42,13 +64,17 @@ struct Vertex {
     normal: [f32; 3],
     uv: [f32; 2],
     color: [f32; 3],
+    /// Per-vertex street-light spill weight (C230/C231), 0..1, neutral;
+    /// tinted and scaled in the shader by the night-light sliders.
+    night: [u8; 4],
 }
 
-const VERTEX_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+const VERTEX_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x3,
     1 => Float32x3,
     2 => Float32x2,
     3 => Float32x3,
+    4 => Unorm8x4,
 ];
 
 #[repr(C)]
@@ -69,6 +95,15 @@ struct Uniforms {
     zenith: [f32; 4],
     /// local vertical
     sky_up: [f32; 4],
+    /// direction towards the moon (xyz) + illuminated fraction (w)
+    moon_dir: [f32; 4],
+    /// moon phase (0 new .. 0.5 full .. 1 new), rest unused
+    moon_phase: [f32; 4],
+    /// Colour and density of the emitted night light (C231): lamps' mix x
+    /// brightness, applied to night lightmaps and street-light spill.
+    night_light: [f32; 4],
+    /// Model matrix of the aircraft lights (their space, whatever the group)
+    light_model: [[f32; 4]; 4],
     /// Light view-projection per cascade.
     cascades: [[[f32; 4]; 4]; SHADOW_CASCADES],
     /// Cascade far distances (xyz) + shadow enabled (w).
@@ -85,15 +120,29 @@ struct Uniforms {
 /// Una luce come la vede lo shader (16 byte per vettore, come WGSL).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct GpuLight {
+pub(crate) struct GpuLight {
+    /// xyz position, w = range
     position: [f32; 4],
+    /// diffuse rgb, w = intensity
     color: [f32; 4],
+    /// ambient rgb, w unused
+    ambient: [f32; 4],
+    /// specular rgb, w unused
+    specular: [f32; 4],
+    /// xyz direction, w = spot flag
     direction: [f32; 4],
+    /// x = cos(spot-cutoff), y = spot exponent, z/w unused
+    spot: [f32; 4],
+    /// xyz = c, l, q attenuation coefficients (FG legacy)
     attenuation: [f32; 4],
 }
 
-/// Quante luci entrano nel frame (uniform da 8 × 64 byte).
-pub const MAX_LIGHTS: usize = 8;
+/// Quante luci entrano nel frame (uniform da 32 × 64 byte = 2 KB per draw group).
+///
+/// Era 8: il G91 ne dichiara 37, quindi la notte era illuminata "a chiazze" —
+/// le luci che perdevano il punteggio non esistevano, e non c'era modo di
+/// distinguerlo da una luce spenta. Con 32 il tetto non taglia più una cabina.
+pub const MAX_LIGHTS: usize = 32;
 
 /// GPU layout of one object: local transform + material parameters.
 #[repr(C)]
@@ -108,14 +157,28 @@ struct ObjectData {
     p2: [f32; 4],
     /// (uv centre u/v, rotation in degrees, depth layer)
     p3: [f32; 4],
+    /// (ambient rgb, diffuse replaces the AC3D colour)
+    p4: [f32; 4],
+    /// (specular rgb, shininess)
+    p5: [f32; 4],
 }
 
 impl ObjectData {
     fn neutral() -> Self {
-        Self::from_pose(&MeshPose::default())
+        Self {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            p0: [1.0, 0.0, 0.0, 0.0],
+            p1: [1.0, 1.0, 1.0, 0.0],
+            p2: [0.0, 0.0, 1.0, 0.0],
+            p3: [0.5, 0.5, 0.0, 0.0],
+            p4: [1.0, 1.0, 1.0, 0.0],
+            p5: [0.0, 0.0, 0.0, 1.0],
+        }
     }
 
-    fn from_pose(pose: &MeshPose) -> Self {
+    fn from_pose(pose: &MeshPose, mesh: &GpuMesh) -> Self {
+        let ambient = pose.ambient_colour(mesh.material_ambient);
+        let specular = pose.specular_colour(mesh.material_specular);
         Self {
             model: pose.model.to_cols_array_2d(),
             p0: [
@@ -124,7 +187,17 @@ impl ObjectData {
                 pose.emission[1],
                 pose.emission[2],
             ],
-            p1: [pose.diffuse[0], pose.diffuse[1], pose.diffuse[2], 0.0],
+            // w = use the texture alpha (transparent meshes, FG model_transparent)
+            p1: [
+                pose.diffuse[0],
+                pose.diffuse[1],
+                pose.diffuse[2],
+                match mesh.blend {
+                    Blend::Alpha => 1.0,
+                    Blend::Cutout => 2.0,
+                    _ => 0.0,
+                },
+            ],
             p2: [
                 pose.uv_offset[0],
                 pose.uv_offset[1],
@@ -136,6 +209,18 @@ impl ObjectData {
                 pose.uv_center[1],
                 pose.uv_rotate_deg,
                 pose.layer,
+            ],
+            p4: [
+                ambient[0],
+                ambient[1],
+                ambient[2],
+                if pose.diffuse_replace { 1.0 } else { 0.0 },
+            ],
+            p5: [
+                specular[0],
+                specular[1],
+                specular[2],
+                mesh.material_shininess,
             ],
         }
     }
@@ -152,10 +237,20 @@ pub struct Camera {
     pub light_dir: Vec3,
     /// Direction towards the sun (sky pass).
     pub sun_dir: Vec3,
+    /// Direction towards the moon (sky pass / night light).
+    pub moon_dir: Vec3,
+    /// Illuminated fraction of the moon, 0..1 (0 = new, 1 = full).
+    pub moon_illumination: f32,
+    /// Moon phase, 0..1 (0 = new, 0.25 first quarter, 0.5 full, 0.75 last).
+    pub moon_phase: f32,
     /// Local vertical at the camera (sky gradient reference).
     pub sky_up: Vec3,
     /// Fog density per metre (matches the horizon colour).
     pub fog_density: f32,
+    /// Colour and density of the emitted night light (C231): the three lamp
+    /// families mixed and scaled by the six `/sim/rendering/osm/night/*`
+    /// sliders. Applied to the night lightmaps and the street-light spill.
+    pub night_light: [f32; 3],
     /// Draw the sky pass. Disabled for mask renders (magenta background).
     pub sky_visible: bool,
     /// Shadow casting on/off (A/B and cheap mode).
@@ -225,6 +320,40 @@ impl Camera {
         Self::look_at_fov(eye, eye + fwd, up, fov_deg, aspect, near, far)
     }
 
+    /// The same camera moved by `delta` (shifted world frame), keeping the pass
+    /// parameters (sky, fog, lights, shadows).
+    ///
+    /// Measured need (C97/TAA): a still render cannot show what the live window
+    /// sees *while moving*, and the temporal accumulation is the suspect when
+    /// coplanar panel layers mix during taxiing. `fgviewer --move-per-frame`
+    /// uses this to advance the camera between accumulated frames, so the A/B
+    /// runs on the same final pose (see `docs/world-precision.md` §9).
+    pub fn translated(&self, delta: Vec3) -> Self {
+        if delta == Vec3::ZERO {
+            return *self;
+        }
+        let mut moved = Self::look_dir(
+            self.eye + delta,
+            self.forward,
+            self.up,
+            self.fov_deg,
+            self.aspect,
+            self.near,
+            self.far,
+        );
+        moved.light_dir = self.light_dir;
+        moved.sun_dir = self.sun_dir;
+        moved.moon_dir = self.moon_dir;
+        moved.moon_illumination = self.moon_illumination;
+        moved.moon_phase = self.moon_phase;
+        moved.sky_up = self.sky_up;
+        moved.fog_density = self.fog_density;
+        moved.night_light = self.night_light;
+        moved.sky_visible = self.sky_visible;
+        moved.shadows = self.shadows;
+        moved
+    }
+
     /// Same, with an explicit vertical field of view (FG reports its own).
     pub fn look_at_fov(
         eye: Vec3,
@@ -253,8 +382,12 @@ impl Camera {
             far,
             light_dir,
             sun_dir: -light_dir,
+            moon_dir: Vec3::new(0.0, 0.0, -1.0),
+            moon_illumination: 0.0,
+            moon_phase: 0.5,
             sky_up: Vec3::Z,
             fog_density: 1.0 / 12_000.0,
+            night_light: [0.91, 0.76, 0.638],
             sky_visible: true,
             shadows: true,
         }
@@ -273,6 +406,7 @@ pub struct GpuMesh {
     pub base_vertex: i32,
     pub index_count: u32,
     pub texture_bind_group: wgpu::BindGroup,
+    pub lightmap_bind_group: wgpu::BindGroup,
     pub triangles: usize,
     /// Transparency class (decided by the loader).
     pub blend: Blend,
@@ -284,6 +418,12 @@ pub struct GpuMesh {
     pub local_bounds: Aabb,
     /// Draw both faces; otherwise back faces are culled.
     pub double_sided: bool,
+    /// AC3D material channels the shader needs per object (the pose replaces
+    /// them when a `<material>` animation supplies the same channel).
+    pub material_ambient: [f32; 3],
+    pub material_emissive: [f32; 3],
+    pub material_specular: [f32; 3],
+    pub material_shininess: f32,
 }
 
 pub struct GpuScene {
@@ -370,9 +510,13 @@ pub struct Renderer {
     tonemap_pipeline: wgpu::RenderPipeline,
     tonemap_layout: wgpu::BindGroupLayout,
     tonemap_shader: wgpu::ShaderModule,
-    tonemap_bind_group: wgpu::BindGroup,
-    /// Tone map from either TAA history texture (ping-pong).
-    tonemap_history: [wgpu::BindGroup; 2],
+    /// Tone map input: the bloom composite (TAA output + glow).
+    tonemap_source: wgpu::BindGroup,
+    /// Logarithmic visual sensitivity in EV stops (`/sim/rendering/exposure-ev`).
+    exposure_ev: std::cell::Cell<f32>,
+    exposure_buffer: wgpu::Buffer,
+    /// Emissive glow (C97 follow-up: FG's `<effect>` quads, our own chain).
+    bloom: bloom::Bloom,
     taa_pipeline: wgpu::RenderPipeline,
     taa_layout: wgpu::BindGroupLayout,
     taa_bind_group: [wgpu::BindGroup; 2],
@@ -380,6 +524,8 @@ pub struct Renderer {
     /// Frame counter for the TAA jitter sequence (interior mutability: the
     /// render functions take `&self`).
     frame: std::cell::Cell<u32>,
+    /// How stale the TAA history is (C97, `TAA_MOTION_GATE_PX`).
+    taa_motion: taa::MotionGate,
     /// Set after a resize: the first frame has no usable history.
     taa_reset: std::cell::Cell<bool>,
     sky_pipeline: wgpu::RenderPipeline,
@@ -398,7 +544,14 @@ pub struct Renderer {
     /// Luci dell'aereo per il frame corrente (uniform, C79).
     frame_lights: [GpuLight; MAX_LIGHTS],
     light_count: [u32; 4],
+    /// Somma delle intensità dell'ultimo frame (per loggare i cambiamenti).
+    light_total: f32,
+    /// Model matrix of the aircraft lights (set with `set_lights`).
+    light_model: Mat4,
     texture_layout: wgpu::BindGroupLayout,
+    lightmap_layout: wgpu::BindGroupLayout,
+    black_lightmap_bind_group: wgpu::BindGroup,
+    lightmaps: texture::Cache,
     object_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Clamp-to-edge sampler for FG decals (`<wrapu>false</wrapu>`).
@@ -407,6 +560,11 @@ pub struct Renderer {
     /// Object-ID probe: every mesh drawn with a unique colour (the mesh index),
     /// to go from a pixel back to the piece (`--probe-objects`).
     pub probe_ids: bool,
+    /// FlightGear's 2D HUD overlay (the drawing list comes from `fgviewer`).
+    hud: hud::Resources,
+    /// Persistent texture cache: paging the terrain must not re-decode/re-upload
+    /// the orthophotos of the tiles that stayed loaded.
+    textures: texture::Cache,
 }
 
 impl Renderer {
@@ -436,6 +594,14 @@ impl Renderer {
         let mut features = wgpu::Features::empty();
         if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        // Compressed GPU textures (orthophotos DXT1/DXT3/DXT5): 512 MB decoded
+        // would not fit next to the aircraft; uploaded compressed it is 1/8.
+        if adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        {
+            features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
         }
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -469,6 +635,28 @@ impl Renderer {
 
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let lightmap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lightmap layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -589,6 +777,51 @@ impl Renderer {
         );
         let white_view = white.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // 1x1 black fallback lightmap (meshes without a night lightmap).
+        let black = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("black lightmap"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            black.as_image_copy(),
+            &[0, 0, 0, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let black_lightmap_view = black.create_view(&wgpu::TextureViewDescriptor::default());
+        let black_lightmap_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("black lightmap"),
+            layout: &lightmap_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&black_lightmap_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
         // Tone-mapping pass: HDR resolve texture -> 8-bit display target.
         let tonemap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tonemap layout"),
@@ -609,8 +842,25 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
             ],
         });
+        let exposure_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("exposure"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&exposure_buffer, 0, bytemuck::bytes_of(&[0.0f32; 4]));
         let tonemap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tonemap"),
             source: wgpu::ShaderSource::Wgsl(TONEMAP_SHADER.into()),
@@ -624,11 +874,19 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let tonemap_bind_group = make_tonemap_bind_group(
+        // Bloom: the tone mapper reads its composite, not the TAA output.
+        let mut bloom = bloom::Bloom::new(&device, &queue, width, height);
+        bloom.set_sources(
+            &device,
+            [&targets.taa[0], &targets.taa[1]],
+            &tonemap_sampler,
+        );
+        let tonemap_source = make_tonemap_bind_group(
             &device,
             &tonemap_layout,
-            &targets.resolved_view,
+            bloom.composite(),
             &tonemap_sampler,
+            &exposure_buffer,
         );
         let tonemap_pipeline = tonemap_pipeline(
             &device,
@@ -639,7 +897,7 @@ impl Renderer {
         // TAA: fullscreen blend of the jittered frame with its history.
         let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("taa"),
-            source: wgpu::ShaderSource::Wgsl(TAA_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(taa::SHADER.into()),
         });
         let taa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("taa layout"),
@@ -689,28 +947,24 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let taa_bind_group = [
-            make_taa_bind_group(
+            taa::bind_group(
                 &device,
                 &taa_layout,
-                &targets,
+                &targets.resolved_view,
+                &targets.taa[0],
                 &tonemap_sampler,
                 &taa_params,
-                0,
             ),
-            make_taa_bind_group(
+            taa::bind_group(
                 &device,
                 &taa_layout,
-                &targets,
+                &targets.resolved_view,
+                &targets.taa[1],
                 &tonemap_sampler,
                 &taa_params,
-                1,
             ),
         ];
-        let tonemap_history = [
-            make_tonemap_bind_group(&device, &tonemap_layout, &targets.taa[0], &tonemap_sampler),
-            make_tonemap_bind_group(&device, &tonemap_layout, &targets.taa[1], &tonemap_sampler),
-        ];
-        let taa_pipeline = taa_pipeline(&device, &taa_shader, &taa_layout);
+        let taa_pipeline = taa::pipeline(&device, &taa_shader, &taa_layout, HDR_FORMAT);
         let timestamps = Timestamps::new(&device, &queue);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -810,6 +1064,7 @@ impl Renderer {
                 Some(&texture_layout),
                 Some(&object_layout),
                 Some(&shadow_layout),
+                Some(&lightmap_layout),
             ],
             immediate_size: 0,
         });
@@ -821,6 +1076,7 @@ impl Renderer {
         });
         let sky_pipeline = sky_pipeline(&device, &sky_shader, &uniform_layout, HDR_FORMAT);
         let shadow_pipeline = shadow_pipeline(&device, &shader, &pipeline_layout);
+        let hud = hud::Resources::new(&device, &queue);
 
         Ok(Self {
             instance,
@@ -837,13 +1093,16 @@ impl Renderer {
             tonemap_pipeline,
             tonemap_layout,
             tonemap_shader,
-            tonemap_bind_group,
-            tonemap_history,
+            tonemap_source,
+            exposure_ev: std::cell::Cell::new(0.0),
+            exposure_buffer,
+            bloom,
             taa_pipeline,
             taa_layout,
             taa_bind_group,
             taa_params,
             frame: std::cell::Cell::new(0),
+            taa_motion: taa::MotionGate::new(),
             taa_reset: std::cell::Cell::new(true),
             sky_pipeline,
             shadow_layers,
@@ -856,93 +1115,26 @@ impl Renderer {
             uniform_stride,
             frame_lights: [GpuLight::default(); MAX_LIGHTS],
             light_count: [0; 4],
+            light_total: -1.0,
+            light_model: Mat4::IDENTITY,
             texture_layout,
+            lightmap_layout,
+            black_lightmap_bind_group,
+            lightmaps: texture::Cache::new(),
             object_layout,
             sampler,
             clamp_sampler,
             white_view,
             probe_ids: false,
+            hud,
+            textures: texture::Cache::new(),
         })
-    }
-
-    /// Lights for the next frames (aircraft `<light>` elements, C79).
-    ///
-    /// Kept to [`MAX_LIGHTS`]: the shader loops over `light_count.x`, so the cost
-    /// is bounded and the result deterministic. With a `focus` (the camera eye)
-    /// the *near* lights win over the merely bright ones, which is what makes the
-    /// cockpit's `canopy-ambient-*` lights win from inside (C80).
-    pub fn set_lights(&mut self, lights: &[fg_scene::Light], focus: Option<Vec3>) {
-        let mut sorted: Vec<&fg_scene::Light> =
-            lights.iter().filter(|l| l.intensity > 0.001).collect();
-        sorted.sort_by(|a, b| {
-            // Punteggio = quanto quella luce illumina **il punto di riferimento**
-            // (l'occhio): luminosità × attenuazione OSG alla distanza dal focus ×
-            // dentro/fuori dal cono dello spot. È la stessa valutazione che fa
-            // FG per le sue luci (C84): con la sola distanza vincevano gli spot
-            // della consolle, che non toccano i pannelli, e la cabina restava nera.
-            let score = |l: &fg_scene::Light| {
-                let brightness = l.intensity * (l.color[0] + l.color[1] + l.color[2]) / 3.0;
-                let Some(focus) = focus else {
-                    return brightness;
-                };
-                let delta = Vec3::from_array(l.position) - focus;
-                let d = delta.length();
-                let att = 1.0
-                    / (l.attenuation[0] + l.attenuation[1] * d + l.attenuation[2] * d * d)
-                        .max(1e-4);
-                let cone = if l.spot {
-                    let dir = Vec3::from_array(l.direction).normalize_or_zero();
-                    let to_focus = (-delta).normalize_or_zero();
-                    to_focus.dot(dir).max(0.0).powf(l.spot_exponent.max(1.0))
-                } else {
-                    1.0
-                };
-                brightness * att * cone
-            };
-            score(b)
-                .partial_cmp(&score(a))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        self.frame_lights = [GpuLight::default(); MAX_LIGHTS];
-        let n = sorted.len().min(MAX_LIGHTS);
-        for (slot, light) in self.frame_lights.iter_mut().zip(sorted.iter().take(n)) {
-            *slot = GpuLight {
-                position: [
-                    light.position[0],
-                    light.position[1],
-                    light.position[2],
-                    light.range,
-                ],
-                color: [
-                    light.color[0],
-                    light.color[1],
-                    light.color[2],
-                    light.intensity,
-                ],
-                direction: [
-                    light.direction[0],
-                    light.direction[1],
-                    light.direction[2],
-                    if light.spot { 1.0 } else { 0.0 },
-                ],
-                attenuation: [
-                    light.attenuation[0],
-                    light.attenuation[1],
-                    light.attenuation[2],
-                    light.spot_exponent,
-                ],
-            };
-        }
-        self.light_count = [n as u32, 0, 0, 0];
-        log::debug!(
-            "GPU lights: {n} attive (prima: {:?})",
-            sorted.first().map(|l| (l.position, l.color, l.intensity))
-        );
     }
 
     /// Upload a CPU scene to GPU buffers. Texture files are cached per call.
     pub fn upload(&self, scene: &Scene) -> anyhow::Result<GpuScene> {
-        let mut cache: HashMap<(std::path::PathBuf, bool), wgpu::BindGroup> = HashMap::new();
+        self.textures.begin_upload();
+        self.lightmaps.begin_upload();
         let mut meshes = Vec::with_capacity(scene.meshes.len());
         // The whole scene in two buffers (see `GpuScene::vertex_buffer`).
         let vertex_bytes: usize = scene
@@ -985,7 +1177,7 @@ impl Renderer {
             let has_texture = mesh
                 .texture
                 .as_deref()
-                .map(|p| !texture_is_placeholder(p))
+                .map(|p| !texture::texture_is_placeholder(p))
                 .unwrap_or(false);
             // Untextured/placeholder parts (G91 fuel panels, fans, ...) would
             // otherwise be pure white; a neutral grey blends with the livery.
@@ -1005,26 +1197,29 @@ impl Renderer {
             debug_assert_eq!(arena.len() as i32, base_vertex);
             debug_assert_eq!(indices.len() as u32, packed.first_index);
             for i in 0..mesh.positions.len() {
+                let night = mesh.night_color.get(i).copied().unwrap_or([0.0; 3]);
                 arena.push(Vertex {
                     position: mesh.positions[i],
                     normal: mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                     uv: mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                     color,
+                    night: [
+                        (night[0].clamp(0.0, 1.0) * 255.0) as u8,
+                        (night[1].clamp(0.0, 1.0) * 255.0) as u8,
+                        (night[2].clamp(0.0, 1.0) * 255.0) as u8,
+                        255,
+                    ],
                 });
             }
 
             let texture_bind_group = match &mesh.texture {
-                Some(path) => {
-                    let key = (path.clone(), mesh.wrap);
-                    if let Some(bg) = cache.get(&key) {
-                        bg.clone()
-                    } else {
-                        let bg = self.load_texture_bind_group(path, mesh.wrap)?;
-                        cache.insert(key, bg.clone());
-                        bg
-                    }
-                }
-                None => self.white_bind_group(),
+                Some(path) => self.textures.bind_group(self, path, mesh.wrap)?,
+                None => texture::white_bind_group(self),
+            };
+
+            let lightmap_bind_group = match mesh.texture.as_deref().and_then(lightmap_path) {
+                Some(path) => self.lightmaps.lightmap_group(self, &path, mesh.wrap),
+                None => self.black_lightmap_bind_group.clone(),
             };
 
             let first_index = packed.first_index;
@@ -1038,12 +1233,17 @@ impl Renderer {
                 base_vertex,
                 index_count: mesh.indices.len() as u32,
                 texture_bind_group,
+                lightmap_bind_group,
                 triangles: mesh.triangle_count(),
                 blend: mesh.blend,
                 local_center: mesh.center(),
                 casts_shadow: mesh.casts_shadow,
                 local_bounds: mesh.bounds(),
                 double_sided: mesh.double_sided,
+                material_ambient: mesh.material.ambient,
+                material_emissive: mesh.material.emissive,
+                material_specular: mesh.material.specular,
+                material_shininess: mesh.material.shininess,
             });
         }
 
@@ -1089,7 +1289,9 @@ impl Renderer {
             index_buffers.len()
         );
 
-        let (object_buffer, object_bind_group) = self.create_objects(meshes.len());
+        let (object_buffer, object_bind_group) = self.create_objects(&meshes);
+        self.textures.end_upload();
+        self.lightmaps.end_upload();
         Ok(GpuScene {
             meshes,
             bounds: scene.bounds,
@@ -1100,10 +1302,10 @@ impl Renderer {
         })
     }
 
-    fn create_objects(&self, count: usize) -> (wgpu::Buffer, wgpu::BindGroup) {
+    fn create_objects(&self, meshes: &[GpuMesh]) -> (wgpu::Buffer, wgpu::BindGroup) {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh models"),
-            size: (count.max(1) as u64) * std::mem::size_of::<ObjectData>() as u64,
+            size: (meshes.len().max(1) as u64) * std::mem::size_of::<ObjectData>() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1116,7 +1318,23 @@ impl Renderer {
             }],
         });
         // Start with the neutral pose: static scenes never need an update.
-        let data = vec![ObjectData::neutral(); count.max(1)];
+        let data: Vec<ObjectData> = if meshes.is_empty() {
+            vec![ObjectData::neutral()]
+        } else {
+            meshes
+                .iter()
+                .map(|mesh| {
+                    // Static scenery has no animation plan: its AC3D/material
+                    // emission (C232 airport lamp lenses, static models) is the
+                    // base pose.
+                    let pose = MeshPose {
+                        emission: mesh.material_emissive,
+                        ..MeshPose::default()
+                    };
+                    ObjectData::from_pose(&pose, mesh)
+                })
+                .collect()
+        };
         self.queue
             .write_buffer(&buffer, 0, bytemuck::cast_slice(&data));
         (buffer, bind_group)
@@ -1131,7 +1349,11 @@ impl Renderer {
                 scene.meshes.len()
             );
         }
-        let data: Vec<ObjectData> = poses.iter().map(ObjectData::from_pose).collect();
+        let data: Vec<ObjectData> = poses
+            .iter()
+            .zip(&scene.meshes)
+            .map(|(pose, mesh)| ObjectData::from_pose(pose, mesh))
+            .collect();
         self.queue
             .write_buffer(&scene.object_buffer, 0, bytemuck::cast_slice(&data));
         Ok(())
@@ -1143,114 +1365,34 @@ impl Renderer {
         self.update_mesh_state(scene, &poses)
     }
 
-    fn white_bind_group(&self) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("white"),
-            layout: &self.texture_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.white_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
+    /// Replace the texture of one uploaded mesh (live Canvas surface, C215):
+    /// geometry, blend class and transforms stay where they are.
+    pub fn set_mesh_texture(
+        &self,
+        scene: &mut GpuScene,
+        mesh_index: usize,
+        image: &image::RgbaImage,
+        wrap: bool,
+    ) {
+        if let Some(mesh) = scene.meshes.get_mut(mesh_index) {
+            mesh.texture_bind_group = texture::bind_group_for_image(self, image, wrap);
+        }
     }
 
-    fn load_texture_bind_group(&self, path: &Path, wrap: bool) -> anyhow::Result<wgpu::BindGroup> {
-        let is_dds = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("dds"));
-        let loaded: anyhow::Result<image::RgbaImage> = if is_dds {
-            dds::decode_file(path).map(dds::DdsImage::into_rgba_image)
-        } else {
-            image::open(path)
-                .map(|i| i.to_rgba8())
-                .map_err(anyhow::Error::from)
-        };
-        let img = match loaded {
-            Ok(img) => img,
-            Err(e) => {
-                log::warn!("texture non caricata ({}): {}", path.display(), e);
-                return Ok(self.white_bind_group());
-            }
-        };
-        let (w, h) = img.dimensions();
-        // FG uses tiny placeholder PNGs for liveries that are generated at
-        // runtime by Canvas (G91); rendering them gives a black aircraft.
-        if w < 64 || h < 64 {
-            log::debug!(
-                "texture placeholder ignorata: {} ({}x{})",
-                path.display(),
-                w,
-                h
-            );
-            return Ok(self.white_bind_group());
+    /// Replace the texture of one uploaded mesh with an image file (live
+    /// livery switch, C216): goes through the same file cache as `upload`.
+    pub fn set_mesh_texture_file(
+        &self,
+        scene: &mut GpuScene,
+        mesh_index: usize,
+        path: &Path,
+        wrap: bool,
+    ) -> anyhow::Result<()> {
+        let bind_group = self.textures.bind_group(self, path, wrap)?;
+        if let Some(mesh) = scene.meshes.get_mut(mesh_index) {
+            mesh.texture_bind_group = bind_group;
         }
-        // Generate the mip chain on the CPU (box filter). Terrain UVs are in
-        // texture tiles and the ground is seen at grazing angles: without mips
-        // the result is aliasing/streaks.
-        let mips = mip_chain(&img);
-        let mip_count = mips.len() as u32;
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(&path.display().to_string()),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: mip_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        for (level, mip) in mips.iter().enumerate() {
-            let (mw, mh) = mip.dimensions();
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                mip.as_raw(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * mw),
-                    rows_per_image: Some(mh),
-                },
-                wgpu::Extent3d {
-                    width: mw,
-                    height: mh,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("texture"),
-            layout: &self.texture_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(if wrap {
-                        &self.sampler
-                    } else {
-                        &self.clamp_sampler
-                    }),
-                },
-            ],
-        }))
+        Ok(())
     }
 
     /// Fullscreen tone-mapping pipeline for an explicit target format
@@ -1262,6 +1404,16 @@ impl Renderer {
             &self.tonemap_layout,
             format,
         )
+    }
+
+    /// Visual sensitivity in EV stops: +1 doubles the tone-map input, -1 halves
+    /// it. Clamped to ±8 EV so a bad property cannot blank or white-out a frame.
+    pub fn set_exposure(&self, ev: f32) {
+        self.exposure_ev.set(ev.clamp(-8.0, 8.0));
+    }
+
+    pub fn exposure(&self) -> f32 {
+        self.exposure_ev.get()
     }
 
     /// Recreate the internal HDR targets (window resize).
@@ -1285,45 +1437,40 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        self.tonemap_bind_group = make_tonemap_bind_group(
+        self.bloom.resize(
+            &self.device,
+            [&self.targets.taa[0], &self.targets.taa[1]],
+            &sampler,
+            width,
+            height,
+        );
+        self.tonemap_source = make_tonemap_bind_group(
             &self.device,
             &self.tonemap_layout,
-            &self.targets.resolved_view,
+            self.bloom.composite(),
             &sampler,
+            &self.exposure_buffer,
         );
-        self.tonemap_history = [
-            make_tonemap_bind_group(
+        self.taa_bind_group = [
+            taa::bind_group(
                 &self.device,
-                &self.tonemap_layout,
+                &self.taa_layout,
+                &self.targets.resolved_view,
                 &self.targets.taa[0],
                 &sampler,
+                &self.taa_params,
             ),
-            make_tonemap_bind_group(
+            taa::bind_group(
                 &self.device,
-                &self.tonemap_layout,
+                &self.taa_layout,
+                &self.targets.resolved_view,
                 &self.targets.taa[1],
                 &sampler,
-            ),
-        ];
-        self.taa_bind_group = [
-            make_taa_bind_group(
-                &self.device,
-                &self.taa_layout,
-                &self.targets,
-                &sampler,
                 &self.taa_params,
-                0,
-            ),
-            make_taa_bind_group(
-                &self.device,
-                &self.taa_layout,
-                &self.targets,
-                &sampler,
-                &self.taa_params,
-                1,
             ),
         ];
         self.taa_reset.set(true);
+        self.taa_motion.reset();
         self.tonemap_pipeline = tonemap_pipeline(
             &self.device,
             &self.tonemap_shader,
@@ -1351,19 +1498,27 @@ impl Renderer {
             "troppi draw group: {} > {MAX_DRAW_GROUPS}",
             groups.len()
         );
-        // Sub-pixel jitter (Halton 2,3) for TAA; the history buffer removes it.
+        // Sub-pixel jitter (Halton 2,3) for TAA; the history buffer removes it —
+        // so the jitter is only applied when a history is actually blended in.
         let frame = self.frame.get();
         self.frame.set(frame.wrapping_add(1));
         let reset = self.taa_reset.replace(false);
-        // On the first frame after a reset there is no history to remove the
-        // jitter, so keep it at zero (single-shot renders stay sharp).
-        let (jx, jy) = if reset {
-            (0.0, 0.0)
-        } else {
+        // The history has no reprojection, so a moving camera must drop it:
+        // otherwise the stale frame is averaged in and two coplanar panel layers
+        // show blended into each other (measured: `TAA_MOTION_GATE_PX`).
+        let motion_px = self.taa_motion.update(camera, self.width, self.height);
+        let keep_history = !reset && motion_px <= TAA_MOTION_GATE_PX;
+        // Without a history nothing averages the jitter: it would shift the whole
+        // image by a random sub-pixel amount every frame and the engraving would
+        // shimmer (measured: two runs on the same pose, 1.456% of pixels apart).
+        // Jitter only when it is averaged.
+        let (jx, jy) = if keep_history {
             (
-                2.0 * (halton(frame + 1, 2) - 0.5) / self.width.max(1) as f32,
-                2.0 * (halton(frame + 1, 3) - 0.5) / self.height.max(1) as f32,
+                2.0 * (taa::halton(frame + 1, 2) - 0.5) / self.width.max(1) as f32,
+                2.0 * (taa::halton(frame + 1, 3) - 0.5) / self.height.max(1) as f32,
             )
+        } else {
+            (0.0, 0.0)
         };
         let jitter = Mat4::from_translation(Vec3::new(jx, jy, 0.0));
         let view_proj = jitter * camera.view_proj;
@@ -1371,7 +1526,7 @@ impl Renderer {
         let taa_index = (frame % 2) as usize;
         let taa_out = 1 - taa_index;
 
-        let (sky, zenith) = sky_colors(camera);
+        let (sky, zenith) = sky::sky_colors(camera);
         let (cascade_matrices, cascade_splits) = cascade_matrices(camera);
         let cascades = cascade_matrices.map(|m| m.to_cols_array_2d());
         let splits = [
@@ -1407,6 +1562,20 @@ impl Renderer {
             sky,
             zenith,
             sky_up: [camera.sky_up.x, camera.sky_up.y, camera.sky_up.z, 0.0],
+            moon_dir: [
+                camera.moon_dir.x,
+                camera.moon_dir.y,
+                camera.moon_dir.z,
+                camera.moon_illumination,
+            ],
+            moon_phase: [camera.moon_phase, 0.0, 0.0, 0.0],
+            night_light: [
+                camera.night_light[0],
+                camera.night_light[1],
+                camera.night_light[2],
+                0.0,
+            ],
+            light_model: self.light_model.to_cols_array_2d(),
             cascades,
             splits,
             shadow_params,
@@ -1433,6 +1602,20 @@ impl Renderer {
                 sky,
                 zenith,
                 sky_up: [camera.sky_up.x, camera.sky_up.y, camera.sky_up.z, 0.0],
+                moon_dir: [
+                    camera.moon_dir.x,
+                    camera.moon_dir.y,
+                    camera.moon_dir.z,
+                    camera.moon_illumination,
+                ],
+                moon_phase: [camera.moon_phase, 0.0, 0.0, 0.0],
+                night_light: [
+                    camera.night_light[0],
+                    camera.night_light[1],
+                    camera.night_light[2],
+                    0.0,
+                ],
+                light_model: self.light_model.to_cols_array_2d(),
                 cascades,
                 splits,
                 shadow_params,
@@ -1465,6 +1648,20 @@ impl Renderer {
                         sky,
                         zenith,
                         sky_up: [camera.sky_up.x, camera.sky_up.y, camera.sky_up.z, 0.0],
+                        moon_dir: [
+                            camera.moon_dir.x,
+                            camera.moon_dir.y,
+                            camera.moon_dir.z,
+                            camera.moon_illumination,
+                        ],
+                        moon_phase: [camera.moon_phase, 0.0, 0.0, 0.0],
+                        night_light: [
+                            camera.night_light[0],
+                            camera.night_light[1],
+                            camera.night_light[2],
+                            0.0,
+                        ],
+                        light_model: self.light_model.to_cols_array_2d(),
                         cascades,
                         splits,
                         shadow_params,
@@ -1580,7 +1777,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.uniform_bind_group, &[offset]);
             pass.set_bind_group(2, &group.scene.object_bind_group, &[]);
             for (mesh_index, mesh) in group.scene.meshes.iter().enumerate() {
-                if mesh.blend != Blend::Opaque {
+                if !matches!(mesh.blend, Blend::Opaque | Blend::Cutout) {
                     continue;
                 }
                 let want_cull = !mesh.double_sided;
@@ -1601,7 +1798,7 @@ impl Renderer {
         let mut order: Vec<(f32, usize, usize, Blend)> = Vec::new();
         for (gi, group) in groups.iter().take(MAX_DRAW_GROUPS).enumerate() {
             for (mi, mesh) in group.scene.meshes.iter().enumerate() {
-                if mesh.blend == Blend::Opaque {
+                if matches!(mesh.blend, Blend::Opaque | Blend::Cutout) {
                     continue;
                 }
                 let center = group.model.transform_point3(mesh.local_center);
@@ -1629,8 +1826,9 @@ impl Renderer {
         drop(pass);
 
         // Temporal accumulation: blend the jittered frame with the history.
+        let blend = if keep_history { TAA_BLEND } else { 1.0 };
         let params = [
-            TAA_BLEND,
+            blend,
             1.0 / self.width.max(1) as f32,
             1.0 / self.height.max(1) as f32,
             if reset { 1.0 } else { 0.0 },
@@ -1658,7 +1856,17 @@ impl Renderer {
         pass.draw(0..3, 0..1);
         drop(pass);
 
-        // Tone mapping into the display target.
+        // Emissive glow: HDR + bright pass, before the tone mapper.
+        self.bloom.encode(encoder, taa_out);
+
+        // Tone mapping into the display target. The EV parameter is written
+        // once per frame (it can change live through the property tree).
+        let ev = self.exposure_ev.get().clamp(-8.0, 8.0);
+        self.queue.write_buffer(
+            &self.exposure_buffer,
+            0,
+            bytemuck::bytes_of(&[ev, 0.0, 0.0, 0.0]),
+        );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tonemap"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1677,7 +1885,7 @@ impl Renderer {
         });
         if let Some(pipeline) = tonemap {
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.tonemap_history[taa_out], &[]);
+            pass.set_bind_group(0, &self.tonemap_source, &[]);
             pass.draw(0..3, 0..1);
         }
         drop(pass);
@@ -1917,6 +2125,7 @@ fn make_tonemap_bind_group(
     layout: &wgpu::BindGroupLayout,
     resolved: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    exposure: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("tonemap"),
@@ -1930,94 +2139,12 @@ fn make_tonemap_bind_group(
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
-        ],
-    })
-}
-
-fn make_taa_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    targets: &Targets,
-    sampler: &wgpu::Sampler,
-    params: &wgpu::Buffer,
-    history: usize,
-) -> wgpu::BindGroup {
-    let (current, previous) = if history == 0 {
-        (&targets.resolved_view, &targets.taa[0])
-    } else {
-        (&targets.resolved_view, &targets.taa[1])
-    };
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("taa"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(current),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(previous),
-            },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: params.as_entire_binding(),
+                resource: exposure.as_entire_binding(),
             },
         ],
     })
-}
-
-fn taa_pipeline(
-    device: &wgpu::Device,
-    shader: &wgpu::ShaderModule,
-    layout: &wgpu::BindGroupLayout,
-) -> wgpu::RenderPipeline {
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("taa layout"),
-        bind_group_layouts: &[Some(layout)],
-        immediate_size: 0,
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("taa"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: HDR_FORMAT,
-                blend: Some(wgpu::BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-/// Halton sequence value in [0,1) for the sub-pixel jitter.
-fn halton(mut index: u32, base: u32) -> f32 {
-    let mut f = 1.0f32;
-    let mut r = 0.0f32;
-    while index > 0 {
-        f /= base as f32;
-        r += f * (index % base) as f32;
-        index /= base;
-    }
-    r
 }
 
 fn tonemap_pipeline(
@@ -2157,28 +2284,6 @@ impl Timestamps {
     }
 }
 
-/// Horizon/zenith colours for the current sun elevation (linear radiance).
-/// A look-alike model tuned against FG screenshots, not Preetham.
-fn sky_colors(camera: &Camera) -> ([f32; 4], [f32; 4]) {
-    let up = camera.sky_up.normalize_or(Vec3::Z);
-    let el = camera.sun_dir.normalize_or(Vec3::Y).dot(up);
-    let t = ((el + 0.12) / 0.27).clamp(0.0, 1.0);
-    let lerp = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-        ]
-    };
-    // Colours tuned against FG's noon sky with the A/B bench.
-    let horizon = lerp([0.50, 0.20, 0.09], [0.13, 0.24, 0.40]);
-    let zenith = lerp([0.03, 0.05, 0.14], [0.05, 0.12, 0.36]);
-    (
-        [horizon[0], horizon[1], horizon[2], camera.fog_density],
-        [zenith[0], zenith[1], zenith[2], 1.0],
-    )
-}
-
 fn sky_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
@@ -2227,18 +2332,23 @@ fn sky_pipeline(
     })
 }
 
-/// Practical split scheme for the cascades (lambda = 0.7, log/uniform mix).
+/// Cascade splits, logarithmic like FG's `HDR/hdr.xml` CSM passes.
+///
+/// FG's four cascades stop at **500 m** (0.1–2 / 2–40 / 40–150 / 150–500 m);
+/// beyond that shadows fall back to lit. With the old practical split
+/// (lambda 0.7, log/uniform mix) and a 120 km far plane, cascade 0 ended at
+/// **12 km**: its texel was 12 m and the bias ~70 m, so nothing inside the
+/// cockpit could ever be shadowed by the hull (measured: `--no-shadows` was
+/// pixel-identical in the cockpit). Pure log over `near .. min(far, 500)`
+/// gives 0.1 → 1.7 / 29 / 500 m — close to FG's ranges with three layers.
 fn cascade_splits(camera: &Camera) -> [f32; SHADOW_CASCADES] {
-    let near = camera.near.max(0.1);
-    let far = camera.far.max(near * 4.0);
-    let lambda = 0.7f32;
+    let near = camera.near.max(0.01);
+    let far = camera.far.clamp(near * 4.0, 500.0);
     let n = SHADOW_CASCADES as f32;
     let mut splits = [0.0f32; SHADOW_CASCADES];
     for (i, split) in splits.iter_mut().enumerate() {
         let p = (i + 1) as f32 / n;
-        let log = near * (far / near).powf(p);
-        let uni = near + (far - near) * p;
-        *split = lambda * log + (1.0 - lambda) * uni;
+        *split = near * (far / near).powf(p);
     }
     splits
 }
@@ -2277,8 +2387,17 @@ fn cascade_matrices(camera: &Camera) -> ([Mat4; SHADOW_CASCADES], [f32; SHADOW_C
             radius = radius.max((*c - center).length());
         }
         let radius = radius.max(0.5);
-        // Light camera: from the sun towards the slice centre.
-        let to_sun = camera.sun_dir.normalize_or(Vec3::Y);
+        // Shadow caster direction: the sun by day, the moon once the sun is
+        // below the horizon (C209). Sampling a sun shadow map for the moon put
+        // moonlit occluders in the wrong space, so moonlight leaked inside the
+        // cockpit.
+        let sun_el = camera.sun_dir.dot(camera.sky_up);
+        let moon_el = camera.moon_dir.dot(camera.sky_up);
+        let to_sun = if sun_el < -0.02 && camera.moon_illumination > 0.02 && moon_el > 0.0 {
+            camera.moon_dir.normalize_or(Vec3::Y)
+        } else {
+            camera.sun_dir.normalize_or(Vec3::Y)
+        };
         let eye = center + to_sun * (radius * 2.0);
         let up = if to_sun.cross(Vec3::Z).length() > 0.1 {
             Vec3::Z
@@ -2500,10 +2619,30 @@ fn upload_arena<T: bytemuck::Pod + bytemuck::Zeroable>(
         .collect()
 }
 
+/// C229: FG night lightmap associated with a scenery texture: osm2city
+/// building/road atlases carry `_LM.png`, procedural buildings use
+/// `buildings-lightmap.png`. Anything else stays unlit at night.
+fn lightmap_path(texture: &Path) -> Option<std::path::PathBuf> {
+    let name = texture.file_name()?.to_str()?;
+    let s = texture.to_string_lossy();
+    let lm = if name == "buildings.png" {
+        texture.with_file_name("buildings-lightmap.png")
+    } else if name == "buildings-caribbean.png" {
+        texture.with_file_name("buildings-caribbean-lightmap.png")
+    } else if s.contains("/osm2city/") && name.ends_with(".png") {
+        let stem = name.strip_suffix(".png")?;
+        texture.with_file_name(format!("{stem}_LM.png"))
+    } else {
+        return None;
+    };
+    lm.is_file().then_some(lm)
+}
+
 fn draw_mesh(pass: &mut wgpu::RenderPass<'_>, scene: &GpuScene, mesh: &GpuMesh, index: usize) {
     let vertex_buffer = &scene.vertex_buffers[mesh.vertex_chunk as usize];
     let index_buffer = &scene.index_buffers[mesh.index_chunk as usize];
     pass.set_bind_group(1, &mesh.texture_bind_group, &[]);
+    pass.set_bind_group(4, &mesh.lightmap_bind_group, &[]);
     pass.set_vertex_buffer(0, vertex_buffer.slice(..));
     pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     // One instance per mesh: the shader reads the pose from the object
@@ -2667,62 +2806,6 @@ fn build_pipeline(
     })
 }
 
-/// Successive 2x2 box-filtered mip levels down to 1x1.
-fn mip_chain(img: &image::RgbaImage) -> Vec<image::RgbaImage> {
-    let mut levels = vec![img.clone()];
-    loop {
-        let last = levels.last().expect("almeno un livello");
-        let (w, h) = last.dimensions();
-        if w <= 1 && h <= 1 {
-            break;
-        }
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = image::RgbaImage::new(nw, nh);
-        for y in 0..nh {
-            for x in 0..nw {
-                let mut acc = [0u32; 4];
-                let mut n = 0u32;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let sx = (x * 2 + dx).min(w - 1);
-                        let sy = (y * 2 + dy).min(h - 1);
-                        let p = last.get_pixel(sx, sy);
-                        for c in 0..4 {
-                            acc[c] += u32::from(p[c]);
-                        }
-                        n += 1;
-                    }
-                }
-                let px = image::Rgba([
-                    (acc[0] / n) as u8,
-                    (acc[1] / n) as u8,
-                    (acc[2] / n) as u8,
-                    (acc[3] / n) as u8,
-                ]);
-                next.put_pixel(x, y, px);
-            }
-        }
-        levels.push(next);
-    }
-    levels
-}
-
-fn texture_is_placeholder(path: &Path) -> bool {
-    let is_dds = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("dds"));
-    let dims = if is_dds {
-        dds::dimensions(path)
-    } else {
-        image::image_dimensions(path).ok()
-    };
-    match dims {
-        Some((w, h)) => w < 64 || h < 64,
-        None => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2809,5 +2892,63 @@ mod tests {
         assert!(plan.is_empty());
         assert_eq!(vcounts, vec![0]);
         assert_eq!(icounts, vec![0]);
+    }
+
+    #[test]
+    fn the_near_shadow_cascade_resolves_the_cockpit() {
+        // Human-scale near field: before C206 cascade 0 ended at 12 km
+        // (texel 12 m, depth bias ~70 m), so nothing inside the cockpit could
+        // ever be shadowed. FG's HDR cascades end at 500 m; the first one has
+        // to be metres, not kilometres.
+        let cockpit = Camera::look_dir(Vec3::ZERO, Vec3::NEG_Z, Vec3::Z, 75.0, 1.5, 0.1, 120_000.0);
+        let splits = cascade_splits(&cockpit);
+        assert!(splits[0] > 1.0 && splits[0] < 5.0, "{splits:?}");
+        assert!(splits[1] > 10.0 && splits[1] < 60.0, "{splits:?}");
+        assert_eq!(splits[2], 500.0);
+        // A short far plane is not stretched to 500 m.
+        let close = Camera::look_dir(Vec3::ZERO, Vec3::NEG_Z, Vec3::Z, 45.0, 1.0, 0.05, 10.0);
+        let splits = cascade_splits(&close);
+        assert!(splits[2] <= 10.0, "{splits:?}");
+    }
+
+    #[test]
+    fn the_shadow_caster_follows_the_moon_at_night() {
+        // A sun shadow map sampled for the moon leaked moonlight into the
+        // cockpit; below the horizon the caster direction is the moon (C209).
+        let day = Camera::look_dir(Vec3::ZERO, Vec3::NEG_Z, Vec3::Z, 75.0, 1.5, 0.1, 500.0);
+        let (sun_by_day, _) = cascade_matrices(&day);
+        let mut night = day;
+        night.sun_dir = Vec3::new(0.0, 0.0, -1.0);
+        night.moon_illumination = 1.0;
+        night.moon_dir = Vec3::new(0.6, 0.0, 0.8);
+        let (moon_right, _) = cascade_matrices(&night);
+        night.moon_dir = Vec3::new(-0.6, 0.0, 0.8);
+        let (moon_left, _) = cascade_matrices(&night);
+        assert_ne!(moon_right[0], moon_left[0]);
+        // By day the moon does not move the shadow map.
+        let mut day_moon = day;
+        day_moon.moon_dir = Vec3::new(0.6, 0.0, 0.8);
+        day_moon.moon_illumination = 1.0;
+        let (sun_with_moon, _) = cascade_matrices(&day_moon);
+        assert_eq!(sun_by_day[0], sun_with_moon[0]);
+    }
+    #[test]
+    fn lightmaps_follow_the_fg_texture_names() {
+        let dir = std::env::temp_dir().join(format!("fglm-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("osm2city"));
+        std::fs::write(dir.join("buildings.png"), b"x").unwrap();
+        std::fs::write(dir.join("buildings-lightmap.png"), b"x").unwrap();
+        std::fs::write(dir.join("osm2city/roads.png"), b"x").unwrap();
+        std::fs::write(dir.join("osm2city/roads_LM.png"), b"x").unwrap();
+        assert!(
+            lightmap_path(&dir.join("buildings.png"))
+                .is_some_and(|p| p.ends_with("buildings-lightmap.png"))
+        );
+        assert!(
+            lightmap_path(&dir.join("osm2city/roads.png"))
+                .is_some_and(|p| p.ends_with("roads_LM.png"))
+        );
+        assert!(lightmap_path(&dir.join("other.png")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

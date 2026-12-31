@@ -5,3 +5,4 @@
 !assets/reference/**/*.png
 __pycache__/
 *.pyc
+/data

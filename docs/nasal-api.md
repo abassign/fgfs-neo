@@ -27,12 +27,12 @@ Globals installed by `fg-assets/src/nasal_host.rs` (`FgNasalHost::install`):
 | `settimer`, `maketimer`, `makesingleshot`, `Timer.*` | `SGEventMgr` | a write from a timer wakes the listeners (C160) |
 | `logprint` | `NasalSys.cxx` | |
 | `_fgcommand`, `addcommand`, `removecommand`, `_cmdarg`, `_interpolate` | `NasalSys.cxx` | stubs, `fgcommand` itself is Nasal (`globals.nas`) |
-| `io.include`, `io.readfile`, `io.writefile`, `io.stat`, `io.read_properties`, `io.write_properties`, `io.subdirectories`, `io.is_directory`, `io.is_file`, `io.exists` | `iolib` + `io.nas` | `nasal_io.rs` |
+| `io.include`, `io.load_nasal`, `io.readfile`, `io.writefile`, `io.stat`, `io.read_properties`, `io.write_properties`, `io.subdirectories`, `io.is_directory`, `io.is_file`, `io.exists` | `iolib` + `io.nas` | `nasal_io.rs`. `io.include` runs the file **in the including scope** and `io.load_nasal` **as a module** (`globals.<ns>` = its `var`s): both happen *inside* the call, in `fg-nasal/src/host_bridge.rs` |
 | `stat`, `readln`, `resolvepath`, `finddata`, `directory`, `maketimestamp`, `systime`, `md5` | `iolib` (also as globals) | |
-| `geodinfo` | `NasalPositioned.cxx` | **answers `nil`**: no terrain query behind the host yet |
+| `geodinfo`, `geodtocart`, `carttogeod` | `NasalPositioned.cxx` | `nasal_positioned.rs`. `geodinfo` **answers `nil`** (no terrain query behind the host yet); the two conversions are SimGear's WGS84 ↔ ECEF, and `geo.Coord` is built on them |
 | `isa` | `globals.nas` (pure Nasal) | walks `parents` |
 | `srand`, `abort` | `mathlib`/`lib` | |
-| namespaces `props`, `props.Node.*`, `props.getNode`, `gui.Dialog`, `io`, `bits`, `math`, `canvas`, `globals`, `string`, `geo`, `modules` | mixed | `string`/`geo`/`modules` are **vendored** from fgdata (`assets/nasal/`) |
+| namespaces `props`, `props.Node.*`, `props.getNode`, `gui.Dialog`, `io`, `bits`, `math`, `canvas`, `globals`, `string`, `geo`, `modules`, `std` | mixed | `string`/`geo`/`modules`/`std` are **vendored** from fgdata (`assets/nasal/`; `std` includes `Nasal/std/{hash,string,Vector}.nas`, embedded) |
 
 `fg-nasal` itself provides the language: `print`, `size`, `keys`, `append`,
 `split`, `sprintf`, `typeof`, `die`, `call`, `closure`, `sort`, `find`, … (see
@@ -42,29 +42,47 @@ Globals installed by `fg-assets/src/nasal_host.rs` (`FgNasalHost::install`):
 
 | missing | who needs it | cost of the gap |
 |---|---|---|
-| `io.load_nasal(path, module)` | the aircraft's **module loader** (`load_modules.nas` → `modules.Module.load()`) | the G91's pilot assistant (`Nasal/autopilot/pilot_assistant.nas`) is never compiled in — it is loaded *on demand* by that loader |
-| `airportinfo(icao)`, `findAirportsWithinRange(lat, lon, range)`, `navdb.*` | `pilot_assistant.nas` (airport/runway selection), `pilot_radio_assistant.nas` | the pilot assistant can take off from where it stands but **cannot choose an airport to land at** |
+| ~~`airportinfo`, `findAirportsWithinRange`~~ — **done** (C169: `navdata.rs`, airports+runways), and with them `navinfo`, `findNavaidsWithinRange`, `findNavaidsByID`, `findFixesByID` (C170: navaids, fixes, airways). `navdb.*` is fgdata's own Nasal, not a binding | `pilot_assistant.nas` (airport/runway selection), `pilot_radio_assistant.nas` | — |
+| ~~`/sim/airport/closest-airport-id`, `airportinfo`, `findAirportsWithinRange`~~ — **done** (C169, ADR 0007): `fg-assets/src/navdata.rs` reads FG's `Airports/apt.dat.gz` in the background and the host answers from it | `pilot_assistant.nas` phase 10.0 | — |
 | a real `geodinfo` | `geo.elevation()`, the stand illuminators, `pilot_assistant` (runway elevation) | answer is `nil` — FG's own "no terrain data" — so the callers take their nil branch |
-| `aircraft.nas`, `debug.nas`, `std.nas` (as globals) | a few aircraft (G91: `tyresmoke.nas`, `SFOM_83A_01.nas`) | `undefined symbol: aircraft`, `props.dump` |
+| `aircraft.nas`, `debug.nas` (as globals) | a few aircraft (G91: `tyresmoke.nas`, `SFOM_83A_01.nas`) | `undefined symbol: aircraft`, `props.dump` |
+| the **nav radio** (`/instrumentation/nav/*`: `radials/selected-deg`, `nav-distance`, `signal-quality-norm`) | `pilot_radio_assistant.nas`, the radio gauge | the radio assistant's timer fails on `nil` (`radials/selected-deg` is an OBS *input* in FG, the rest is navdata) |
 | `Coord` arithmetic beyond what `geo.nas` does | `pilot_assistant` (`course_to`, `apply_course_distance`) | those are Nasal in `geo.nas` and work already |
 
 ## The order that works (measured on the G91)
 
 The G91's pilot assistant is behind four doors, in this order:
 
+The airport/runway database is **in** (`navdata.rs`, ADR 0007): the procedure
+selects `[LOWI|08]`, starts the engine and reaches phase `10.2`; what it waits
+for there is the JSBSim throttle/EGT chain, not Nasal.
+
 ```
 menu → sim/G91/menu/command → menu.nas → gui.Dialog.new(G91-Pilot-Assistant.xml)
-  → button "Set active/idle"  (nasal binding → needs `eval` on the control socket, C164)
+  → button "Set active/idle"  (nasal binding → `eval` on the control socket, C164)
     → sim/G91/nasal/modules/set-active-autopilot = 1
       → load_modules.nas (timer, 1 s) → modules.Module.load()
-        → io.load_nasal  ← we are here
-          → pilot_assistant.nas + pilot_impact_control.nas + pilot_intercept.nas
-            → take-off: needs fdm/jsbsim/context/gears/on-ground > 0 (C162, C163)
-            → landing:  needs the navdata bindings above
+        → io.load_nasal → pilot_assistant.nas + pilot_impact_control.nas
+                          + pilot_intercept.nas (+ the radio assistant)
+          → std.Vector.new — std.nas and the `Nasal/std/*.nas` it includes
+          → take-off: the autostart runs (starter phases 2→4, N1/N2 up, C167);
+                      the rollout/rotation needs `/sim/airport/closest-airport-id`
+                      + `airportinfo()` — the nav database
+          → landing:  needs the same navdata bindings
 ```
 
-So: **`io.load_nasal` is the only thing between us and the take-off automation**;
-the landing automation additionally needs the nav database (its own ADR: a port
+All of it runs now: the module is compiled in when the button is pressed and the
+assistant's own timer consumes `engage-pilot-assistant-trigger`
+(`nasal_modules_tests::the_aircraft_module_loader_loads_and_calls_main`). Three
+things were missing besides `io.load_nasal`, and each one was pinned by a test:
+
+| missing | symptom | fix |
+|---|---|---|
+| `/sim/aircraft-dir` in the launcher's runtime | `nil ~ "/Nasal/autopilot"` → `load_modules()` stopped before its first load | `NasalRuntime::with_set_file` publishes it (FG does it **before** Nasal) |
+| `io.is_directory` on an **absolute** path | `Module.setFilePath` answered 0, the module kept the default path and the file was not found | `resolve` accepts any existing path, not only files |
+| `std` (and `io.include`'s scope) | `std.Vector.new` → `undefined symbol: std`, the file did not load | `std` vendored; `io.include` runs in the including scope, as FG does |
+
+The landing automation additionally needs the nav database (its own ADR: a port
 with an FG-shaped adapter, not a script rewrite).
 
 ## Rules, so this never becomes a chase again

@@ -22,11 +22,35 @@ pub fn parse(text: &str, base_dir: &Path) -> anyhow::Result<Scene> {
     parse_with_skip(text, base_dir, &std::collections::HashSet::new())
 }
 
+/// Parse an AC3D document, also looking for textures under `texture_roots`
+/// (FG's `$FG_ROOT` holds `Textures/osm2city/*` for scenery meshes, C220).
+pub fn parse_with_texture_roots(
+    text: &str,
+    base_dir: &Path,
+    texture_roots: &[PathBuf],
+) -> anyhow::Result<Scene> {
+    parse_full(
+        text,
+        base_dir,
+        &std::collections::HashSet::new(),
+        texture_roots,
+    )
+}
+
 /// Parse an AC3D document, skipping objects whose name is in `skip`.
 pub fn parse_with_skip(
     text: &str,
     base_dir: &Path,
     skip: &std::collections::HashSet<String>,
+) -> anyhow::Result<Scene> {
+    parse_full(text, base_dir, skip, &[])
+}
+
+fn parse_full(
+    text: &str,
+    base_dir: &Path,
+    skip: &std::collections::HashSet<String>,
+    texture_roots: &[PathBuf],
 ) -> anyhow::Result<Scene> {
     let lines: Vec<String> = text
         .lines()
@@ -39,6 +63,7 @@ pub fn parse_with_skip(
         lines,
         pos: 0,
         base_dir,
+        texture_roots: texture_roots.to_vec(),
         materials: Vec::new(),
         meshes: BTreeMap::new(),
         skip: skip.clone(),
@@ -84,6 +109,7 @@ struct Parser<'a> {
     lines: Vec<String>,
     pos: usize,
     base_dir: &'a Path,
+    texture_roots: Vec<PathBuf>,
     materials: Vec<Material>,
     /// (texture path, material index, object name, two-sided) -> geometry
     meshes: BTreeMap<(Option<PathBuf>, usize, String, bool), MeshBuilder>,
@@ -152,7 +178,7 @@ impl Parser<'_> {
                 Some("texture") => {
                     let t = tok.get(1).cloned().unwrap_or_default();
                     if !t.is_empty() {
-                        texture = resolve_texture(self.base_dir, &t);
+                        texture = resolve_texture(self.base_dir, &t, &self.texture_roots);
                         if texture.is_none() {
                             log::debug!("AC3D: texture non trovata: {t}");
                         }
@@ -418,6 +444,7 @@ impl Parser<'_> {
                 casts_shadow: true,
                 wrap: true,
                 double_sided: two_sided,
+                night_color: Vec::new(),
             });
         }
         scene.bounds = scene_bounds(&scene.meshes);
@@ -635,7 +662,7 @@ fn parse_vec3(line: &str) -> anyhow::Result<Vec3> {
     Ok(Vec3::new(nums[0], nums[1], nums[2]))
 }
 
-fn resolve_texture(base: &Path, name: &str) -> Option<PathBuf> {
+fn resolve_texture(base: &Path, name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     let name = name.replace('\\', "/");
     let p = base.join(&name);
     if p.is_file() {
@@ -644,6 +671,12 @@ fn resolve_texture(base: &Path, name: &str) -> Option<PathBuf> {
     // FG often references a texture in the sibling/aircraft texture dirs.
     for up in ["..", "../..", "../../.."] {
         let p = base.join(up).join(&name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for root in roots {
+        let p = root.join(&name);
         if p.is_file() {
             return Some(p);
         }

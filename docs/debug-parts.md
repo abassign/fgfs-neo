@@ -57,6 +57,27 @@ recover the index. The log prints, for each requested pixel, mesh name, blend,
 opacity, material and texture, then an area histogram. This is how
 `top`/`top_light` were identified in C97.
 
+## What covers the frame: `FG_DUMP_VISIBLE=1`
+
+The probe answers "what is this pixel"; this answers "what is *most of the
+screen*" — the question a report like *"a solid grey plane invades the cabin"*
+really asks. Every 2 s one log line per mesh, largest projected-bounding-box
+coverage first (top 12), with transparency class, triangles and world size:
+
+```bash
+FG_DUMP_VISIBLE=1 ./launcher.sh      # the launcher passes the environment on
+```
+
+The cockpit view of the G91 at LOWI prints, in order, the runway decal
+(`lf_dbl_solid_yellow`, 100%), the taxiway marks and then the canopy:
+`F_canopY_ant` (47.7%, Opaque, 16500 tri, 1.01x0.37x0.28 m). A mesh that should
+not be there shows up by name without touching any data file.
+
+Cost and limits: rest-pose bounds only (an *animated* blow-up is caught by the
+loader's "mesh fuori scala" warnings, not here); no per-pixel transparency; the
+dump is throttled, so it prints the frame it happens to catch — reproduce for a
+few seconds, then read the last block in the log.
+
 ## Known gap: too many parts for a flag
 
 A G91 model has ~2,750 meshes: `--only-object` works for an already identified

@@ -324,6 +324,23 @@ struct Color {
     rgb: [f64; 3],
     factor_prop: Option<String>,
     factor: f64,
+    /// `<red-prop>`/`<green-prop>`/`<blue-prop>`: FG replaces that channel's
+    /// constant with the **value of a property** (times `<factor>`). The G91's
+    /// panels are exactly this:
+    ///
+    /// ```xml
+    /// <emission>
+    ///   <red-prop>sim/G91/re_emit/gauge_red_light</red-prop>
+    ///   <green>0.0</green>
+    ///   <blue-prop>sim/G91/re_emit/gauge_UV_light_on_red_light</blue-prop>
+    ///   <factor>0.07</factor>
+    /// </emission>
+    /// ```
+    ///
+    /// Ignoring them (and defaulting the missing channels to 1.0) made the whole
+    /// instrument panel emit a **constant magenta** — the glow that ate the
+    /// cockpit at night while the Nasal had every one of those properties at 0.
+    channel_props: Box<[Option<String>; 3]>,
 }
 
 #[derive(Clone, Debug)]
@@ -807,14 +824,12 @@ impl Animations {
                                 mesh.blend = fg_scene::Blend::Alpha;
                             }
                         }
-                        if let Some(c) = pose.diffuse {
-                            for (dst, src) in mesh.material.diffuse.iter_mut().zip(c) {
-                                *dst *= src;
-                            }
-                        }
-                        if let Some(c) = pose.emission {
-                            mesh.material.emissive = c;
-                        }
+                        mesh.material.apply_colors(
+                            pose.diffuse,
+                            pose.ambient,
+                            pose.specular,
+                            pose.emission,
+                        );
                         applied += 1;
                     }
                 }
@@ -886,11 +901,17 @@ impl Material {
         });
         let color = |c: &Color, default: f64| -> [f32; 3] {
             let f = factor(&c.factor_prop, default) * c.factor;
-            [
-                (c.rgb[0] * f) as f32,
-                (c.rgb[1] * f) as f32,
-                (c.rgb[2] * f) as f32,
-            ]
+            let mut out = [0f32; 3];
+            for (i, out) in out.iter_mut().enumerate() {
+                // A channel with its own property takes the property's value;
+                // the others keep the constant (FG's `parseColor`).
+                let value = match &c.channel_props[i] {
+                    Some(path) => props.get(path).map(|v| v.as_f64()).unwrap_or(default),
+                    None => c.rgb[i],
+                };
+                *out = (value * f) as f32;
+            }
+            out
         };
         Some(MaterialPose {
             alpha,
@@ -947,6 +968,9 @@ impl Op {
                     .flatten()
                 {
                     add(&c.factor_prop);
+                    for path in c.channel_props.iter().flatten() {
+                        add(&Some(path.clone()));
+                    }
                 }
             }
             Op::Select(_) | Op::NoShadow(_) | Op::LockedTrack(_) | Op::DistScale(_) => {}
@@ -1267,14 +1291,23 @@ fn parse_tex(anim: Node<'_, '_>, rotate: bool) -> Option<Tex> {
 
 fn parse_color(anim: Node<'_, '_>, tag: &str) -> Option<Color> {
     let n = child(anim, tag)?;
+    let channel = |name: &str| {
+        text(n, &format!("{name}-prop"))
+            .map(|p| normalize_path(&p))
+            .filter(|p| !p.is_empty())
+    };
     Some(Color {
+        // A missing channel is 0, like FG's `MaterialChannel` (-1 clipped):
+        // defaulting it to 1 was a constant additive emission bias on blocks
+        // that name only some channels (C209).
         rgb: [
-            number(n, "red", 1.0),
-            number(n, "green", 1.0),
-            number(n, "blue", 1.0),
+            number(n, "red", 0.0),
+            number(n, "green", 0.0),
+            number(n, "blue", 0.0),
         ],
         factor_prop: text(n, "factor-prop").map(|p| normalize_path(&p)),
         factor: number(n, "factor", 1.0),
+        channel_props: Box::new([channel("red"), channel("green"), channel("blue")]),
     })
 }
 
@@ -1305,9 +1338,8 @@ pub fn static_alpha(anims: &Animations, object: &str) -> Option<f32> {
                 continue;
             }
             if let Some(t) = &m.transparency {
-                if t.factor_prop.is_none() {
-                    alpha = Some((t.alpha * t.factor) as f32);
-                }
+                // Base alpha also with `<factor-prop>`: it marks `Blend::Alpha`.
+                alpha = Some((t.alpha * t.factor) as f32);
             }
         }
     }
@@ -1470,7 +1502,8 @@ fn parse_motion(anim: Node<'_, '_>, unit: &str) -> Option<Motion> {
     if objects.is_empty() {
         return None;
     }
-    let property = text(anim, "property");
+    // Relative gauge paths (`instrumentation/...`) need the leading slash (C201).
+    let property = text(anim, "property").map(|p| normalize_path(&p));
     let factor = number(anim, "factor", 1.0);
     let offset_anim = number(anim, &format!("offset{unit}"), 0.0);
     let min = number(anim, &format!("min{unit}"), f64::NEG_INFINITY);
@@ -1940,6 +1973,7 @@ mod tests {
             casts_shadow: true,
             wrap: true,
             double_sided: true,
+            night_color: Vec::new(),
         });
         let mut props = Tree::new();
         props.set("/gear/door", fg_props::PropValue::Float(1.0));
@@ -2060,6 +2094,50 @@ mod tests {
         assert!(anims.texture_overrides(&props).is_empty());
         props.set("/sim/model/livery/index", fg_props::PropValue::Int(2));
         assert_eq!(anims.texture_overrides(&props).len(), 1);
+    }
+
+    /// The cockpit's panels: constant magenta while every driver is 0 was the
+    /// "the cockpit is emissive" report (C173).
+    #[test]
+    fn a_colour_channel_can_come_from_a_property() {
+        let xml = r#"
+            <animation>
+              <type>material</type>
+              <object-name>panel</object-name>
+              <emission>
+                <red-prop>sim/G91/re_emit/gauge_red_light</red-prop>
+                <green>0.0</green>
+                <blue-prop>sim/G91/re_emit/gauge_UV_light_on_red_light</blue-prop>
+                <factor>0.07</factor>
+              </emission>
+            </animation>
+        "#;
+        let d = doc(xml);
+        let anims = Animations::parse(d.root_element());
+        let mut props = Tree::new();
+        let set =
+            |props: &mut Tree, path: &str, v: f64| props.set(path, fg_props::PropValue::Float(v));
+        set(&mut props, "/sim/G91/re_emit/gauge_red_light", 0.0);
+        set(
+            &mut props,
+            "/sim/G91/re_emit/gauge_UV_light_on_red_light",
+            0.0,
+        );
+        let dark = anims.ops()[0].material_pose(&props).expect("pose");
+        assert_eq!(dark.emission, Some([0.0, 0.0, 0.0]));
+
+        set(&mut props, "/sim/G91/re_emit/gauge_red_light", 1.0);
+        set(
+            &mut props,
+            "/sim/G91/re_emit/gauge_UV_light_on_red_light",
+            1.0,
+        );
+        let lit = anims.ops()[0].material_pose(&props).expect("pose");
+        let e = lit.emission.expect("emission");
+        assert!(
+            (e[0] - 0.07).abs() < 1e-6 && e[1] == 0.0 && (e[2] - 0.07).abs() < 1e-6,
+            "{e:?}"
+        );
     }
 
     #[test]
@@ -2354,6 +2432,23 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_colour_channel_is_zero() {
+        // FG's `MaterialChannel` reads an absent channel as -1, clipped to 0;
+        // defaulting it to 1 was a constant emission bias (C209).
+        let xml = r#"
+            <animation>
+              <type>material</type>
+              <object-name>panel</object-name>
+              <emission><red>0.5</red></emission>
+            </animation>
+        "#;
+        let d = doc(xml);
+        let anims = Animations::parse(d.root_element());
+        let pose = anims.ops()[0].material_pose(&Tree::new()).expect("pose");
+        assert_eq!(pose.emission, Some([0.5, 0.0, 0.0]));
+    }
+
+    #[test]
     fn spin_rate_is_rpm() {
         let xml = r#"
         <PropertyList>
@@ -2416,6 +2511,7 @@ mod tests {
             casts_shadow: true,
             wrap: true,
             double_sided: true,
+            night_color: Vec::new(),
         });
         let mut props = Tree::new();
         props.set("/gear/down", fg_props::PropValue::Float(1.0));

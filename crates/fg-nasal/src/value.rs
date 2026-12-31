@@ -32,14 +32,38 @@ pub enum Key {
 }
 
 impl Key {
+    /// A hash key from a value.
+    ///
+    /// A **number** is a number key, so `h[1]` and `h["1"]` are the same entry
+    /// (Nasal's C implementation converts the number with `num2str`). A string
+    /// is a number key **only when it is that same canonical text**: `"08"` is
+    /// the string key `08`, not the number 8 — a runway number (`08`), an ICAO
+    /// code or a callsign with leading zeros is a *name*, and merging it with
+    /// the number made `airports["LOWI"].runways["08"]` nil (C169).
     pub fn from_value(v: &Value) -> Option<Key> {
         match v {
             Value::Num(n) => Some(Key::Num(n.to_bits())),
-            Value::Str(s) => Some(match num::tonum(s) {
-                Some(n) => Key::Num(n.to_bits()),
-                None => Key::Str(s.clone()),
-            }),
+            Value::Str(s) => Some(Key::Str(s.clone()).canonical()),
             _ => None,
+        }
+    }
+
+    /// La stessa chiave nella forma **canonica**: un testo che è esattamente la
+    /// scrittura di un numero (`"26"`, `"1"`, `"-3"`) è la chiave numerica.
+    ///
+    /// Serve a tenere **simmetrico** l'accesso: `from_value` normalizza i valori
+    /// (`h[1]` e `h["1"]` sono la stessa voce), quindi anche la scrittura deve
+    /// passare di qui — altrimenti un hash costruito dal codice con
+    /// `Key::Str("26")` non si ritrovava più con `h["26"]` (le piste di un
+    /// aeroporto, `airports["LOWI"].runways["26"]`, C169). Un testo con zeri
+    /// iniziali (`"08"`) **non** è canonico: resta il nome `08`.
+    pub fn canonical(self) -> Key {
+        match self {
+            Key::Str(s) => match num::tonum(&s) {
+                Some(n) if num::fromnum(n) == *s => Key::Num(n.to_bits()),
+                _ => Key::Str(s),
+            },
+            k => k,
         }
     }
 
@@ -129,6 +153,7 @@ impl Hash {
     }
 
     pub fn get(&self, k: &Key) -> Option<Value> {
+        let k = &k.clone().canonical();
         match &self.inner {
             HashStore::Map { map, .. } => map.get(k).cloned(),
             HashStore::Frame(env) => match k {
@@ -140,6 +165,7 @@ impl Hash {
     }
 
     pub fn set(&mut self, k: Key, v: Value) {
+        let k = k.canonical();
         match &mut self.inner {
             HashStore::Map { order, map } => {
                 if let std::collections::hash_map::Entry::Vacant(e) = map.entry(k.clone()) {
@@ -158,6 +184,7 @@ impl Hash {
     }
 
     pub fn remove(&mut self, k: &Key) -> bool {
+        let k = &k.clone().canonical();
         match &mut self.inner {
             HashStore::Map { order, map } => {
                 if map.remove(k).is_some() {

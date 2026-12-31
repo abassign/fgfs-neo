@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FGFS 2026 — launcher</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2016%2016%22%3E%3Crect%20width%3D%2216%22%20height%3D%2216%22%20fill%3D%22%2312161c%22%2F%3E%3Cpath%20d%3D%22M2%2011l12-6-3%207-3-2z%22%20fill%3D%22%23e08a2e%22%2F%3E%3C%2Fsvg%3E">
 <style>
   :root {
     --bg: #12161c; --card: #1b2028; --line: #2b3440; --text: #dde3ea;
@@ -229,6 +230,47 @@
   .prow .preset:hover { color: var(--accent); }
   .pbadge { color: var(--accent); border: 1px solid var(--accent); border-radius: 999px;
             padding: 0 .45rem; font-size: 11px; }
+  /* Ultimo render: senza finestra il risultato è un PNG, e va **visto** */
+  #outshot { max-width: 100%; border-radius: .3rem; margin-top: .4rem; }
+  #out-wrap { margin: .4rem 0; }
+  /* Rotta: la tabella delle leghe (A19) */
+  .routetable { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  .routetable th, .routetable td { text-align: left; padding: .15rem .4rem; border-bottom: 1px solid var(--line, #3334); }
+  .routetable th { font-weight: 600; opacity: .8; }
+  .routetable tr.active-leg td { font-weight: 600; }
+  #route-input { font-family: ui-monospace, monospace; }
+  /* Debug: elenco luci attive (C183) */
+  .dbg-mono { font-family: ui-monospace, monospace; font-size: .78rem; }
+  .dbg-dim { color: var(--muted); }
+  .dbg-table td { vertical-align: top; }
+  .dbg-path { display: block; white-space: nowrap; }
+  /* Control: dispositivi e assi virtuali */
+  .ctl-axes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .4rem .9rem; margin: .4rem 0 .7rem; }
+  .ctl-axis { display: grid; grid-template-columns: 6.5rem 1fr 3rem; align-items: center; gap: .4rem; margin: 0; color: var(--text); }
+  .ctl-axis input { margin: 0; }
+  .ctl-axis output { font-family: ui-monospace, monospace; font-size: .78rem; color: var(--muted); text-align: right; }
+  .ctl-device { border: 1px solid var(--line); border-radius: 8px; padding: .5rem .65rem; margin: .4rem 0; background: #151a21; }
+  .ctl-device .k { color: var(--muted); }
+  .ctl-buttons { display: flex; gap: 1rem; flex-wrap: wrap; margin: .3rem 0; }
+  .ctl-buttons label { margin: 0; color: var(--text); }
+  .ctl-cal { border: 1px solid var(--accent, #e08a2e); border-radius: 8px; padding: .7rem; margin-top: .7rem; }
+  .ctl-cal h3 { font-size: .85rem; margin: 0 0 .5rem; color: var(--text); }
+  .ctl-cal .num { width: 4.4rem; padding: .15rem .25rem; font-size: .75rem; }
+  .ctl-cal select { width: auto; max-width: 16rem; padding: .2rem .3rem; font-size: .78rem; }
+  .ctl-cal .rowbtns { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; margin-bottom: .5rem; }
+  .ctl-cal .cap { color: var(--accent, #e08a2e); font-size: .78rem; }
+  .ctl-device.selected { border-color: var(--accent, #e08a2e); }
+  .ctl-device.btn-flash { background: #e08a2e1f; border-color: var(--accent, #e08a2e); transition: background .15s; }
+  .ctl-bits { display: flex; flex-wrap: wrap; gap: .18rem; margin-top: .3rem; }
+  .ctl-bits:empty { display: none; }
+  .ctl-bit { font-family: ui-monospace, monospace; font-size: .65rem; padding: .02rem .24rem;
+             border: 1px solid var(--line); border-radius: 4px; color: var(--muted);
+             background: #0f141a; transition: background .12s, color .12s; }
+  .ctl-bit.on { color: var(--text); background: #284638; border-color: #3fa66a; }
+  .ctl-bit.flash { background: var(--accent, #e08a2e); color: #14181d; border-color: var(--accent, #e08a2e); }
+  .ctl-cal tr.flash td { background: #e08a2e66 !important; color: #fff; transition: background .15s; }
+  .ctl-cal tr.flash td:first-child { box-shadow: inset 3px 0 0 var(--accent, #e08a2e); }
+  .ctl-buttons label.flash { background: #e08a2e33; border-radius: 4px; }
 </style>
 </head>
 <body>
@@ -243,6 +285,12 @@
   <button id="tab-volo" class="on">Volo</button>
   <button id="tab-menu">Menù</button>
   <button id="tab-prop">Property</button>
+  <button id="tab-meteo">Meteo</button>
+  <button id="tab-view">View</button>
+  <button id="tab-airport">Airport</button>
+  <button id="tab-control">Control</button>
+  <button id="tab-osm">[OSM]</button>
+  <button id="tab-debug">Debug</button>
 </nav>
 
 <div class="page on" id="page-volo">
@@ -310,7 +358,34 @@
       <label>Quota <input id="alt" type="number" step="any"></label>
     </div>
     <label>Prua (gradi) <input id="hdg" type="number" step="any"></label>
-    <label>Tile BTG <input id="tile" class="wide"></label>
+    <label>Tile BTG (solo ripiego senza scenario) <input id="tile" class="wide"></label>
+    <p class="hint" id="scenery-hint">scenario: in caricamento…</p>
+    <label>Data (<code>/sim/time/gmt</code>, stagione dell'anno corrente)
+      <input id="time-date" type="date">
+    </label>
+    <div class="grid3">
+      <label>Ora locale <input id="time-hour" type="number" min="0" max="23" step="1" value="12"></label>
+      <label>Minuti <input id="time-minute" type="number" min="0" max="59" step="1" value="0"></label>
+      <label>Stagione
+        <select id="time-season">
+          <option value="">— data scelta —</option>
+          <option value="winter">inverno (21 dic)</option>
+          <option value="spring">primavera (21 mar)</option>
+          <option value="summer">estate (21 giu)</option>
+          <option value="autumn">autunno (21 set)</option>
+        </select>
+      </label>
+    </div>
+    <label class="row">
+      <button type="button" id="time-now">tempo attuale</button>
+      <span class="note" id="time-note"></span>
+    </label>
+    <label>UTC che sarà inviato (<code>/sim/time/gmt</code>; vuoto = ora di sistema)
+      <input id="time-gmt" class="wide" readonly>
+    </label>
+    <p class="hint">Data e ora si applicano <b>subito</b> anche a una finestra già
+      in esecuzione: il viewer riparte da <code>/sim/time/gmt</code> (sole, cielo,
+      orologi) e continua a scorrere da lì.</p>
   </section>
 
   <section class="card" id="view-card">
@@ -323,6 +398,30 @@
     <p class="hint" id="view-hint">Le viste vengono dal <code>-views.xml</code>
       dell'aereo, come in FG (CTRL-V). Le viste «int.» stanno dentro la cabina.</p>
     <p class="hint" id="view-list"></p>
+  </section>
+
+  <section class="card" id="route-card">
+    <h2>Rotta — piano di volo (<code>/autopilot/route-manager/*</code>)</h2>
+    <label>Waypoint, nella sintassi di FlightGear (uno per riga o separati da spazi)
+      <textarea id="route-input" rows="3" spellcheck="false"
+        placeholder="LOWI/08 KTI@FL150 ABESO DCT BAVIS UL1 DELTA LOWW/11"></textarea>
+    </label>
+    <div class="buttons">
+      <button id="route-append" title="aggiunge i waypoint scritti sopra (ABESO@900, LOWI/08, KTI/045/12, VIA-UL1/DELTA)">Aggiungi</button>
+      <button id="route-activate" title="la rotta diventa quella attiva, dalla prima lega (il pulsante Activate del dialogo FG)">Attiva</button>
+      <button id="route-next" title="passa al waypoint successivo">Avanti</button>
+      <button id="route-clear" title="svuota la rotta">Pulisci</button>
+      <button id="route-reload" title="rileggi la rotta dal viewer">Aggiorna</button>
+    </div>
+    <p class="hint" id="route-hint">La rotta vive nel viewer: qui vedi le leghe che ha
+      in memoria, con distanza lungo rotta e quota. Un waypoint con
+      <code>@FL150</code> è una restrizione «a» che l'autopilota dell'aereo legge da
+      <code>/autopilot/route-manager/route/wp[n]/altitude-ft</code>.</p>
+    <div id="route-summary" class="hint"></div>
+    <table class="routetable">
+      <thead><tr><th>#</th><th>waypoint</th><th>lungo rotta</th><th>quota</th></tr></thead>
+      <tbody id="route-legs"></tbody>
+    </table>
   </section>
 
   <section class="card">
@@ -338,9 +437,23 @@
       <label>Frames <input id="frames" type="number" min="1" value="1"></label>
     </div>
     <label class="row"><input type="checkbox" id="window" checked> finestra interattiva</label>
+    <label class="row"><input type="checkbox" id="ufo"> vista UFO (punto di vista libero:
+      frecce = direzioni di spostamento, PgUp/PgDn = sali/scendi, Fine = velocità zero,
+      tasto destro = guarda)</label>
     <label class="row"><input type="checkbox" id="live"> stato live da FlightGear</label>
+    <label>Piano di volo all'avvio (<code>--flight-plan</code>, XML <code>&lt;flightplan&gt;</code>)
+      <input id="fplan" type="text" placeholder="/percorso/piano.fplan (vuoto = nessuna rotta)">
+    </label>
+    <label class="row"><input type="checkbox" id="factivate"> attiva la rotta alla prima lega</label>
     <label class="row"><input type="checkbox" id="physics" checked> fisica JSBSim
       (attiva di default: senza FDM le animazioni restano ferme)</label>
+    <label class="row"><input type="checkbox" id="hud"> HUD di FlightGear
+      (<code>/sim/hud/visibility[1]</code>): velocità, quota, prua a schermo</label>
+    <label>File HUD (<code>/sim/hud/path</code>, da <code>$FG_ROOT/Huds</code>)
+      <select id="hud-path">
+        <option value="">— default di FlightGear —</option>
+      </select>
+    </label>
     <label>FG httpd <input id="fghost" value="127.0.0.1:8080"></label>
   </section>
 
@@ -352,6 +465,10 @@
       <!-- appare quando un render è in corso: chiude quello (e il suo JSBSim) -->
       <button id="btn-stop-render" class="danger" hidden>Stop render</button>
     </div>
+    <div id="out-wrap" hidden>
+      <img id="outshot" alt="ultimo render (PNG)">
+      <p class="hint" id="out-hint"></p>
+    </div>
     <div class="buttons">
       <button id="btn-ab"
         title="confronta FG e il renderer nella stessa inquadratura: richiede FG aperto con httpd (campo sotto), scrive fg/render/overlay/diff in /tmp/ab-launcher-*">A/B con FG</button>
@@ -361,8 +478,9 @@
     </div>
     <p class="notice" id="notice" hidden></p>
     <p class="hint" id="avvio-hint"><b>Avvia</b> fa tutto da solo: compila se il codice è
-      più recente del binario, prepara l'OBJ della tile (lo stesso dei test,
-      `/tmp/fgviewer-test-lowi.obj`) se è vecchio, e poi parte.
+      più recente del binario, carica lo scenario di FlightGear attorno all'aereo
+      (STG/BTG + fotoscenario, se presente; altrimenti prepara l'OBJ della tile),
+      e poi parte.
       Durante un lavoro i pulsanti di avvio restano spenti: il motivo è nel tooltip.</p>
   </section>
 </main>
@@ -372,6 +490,245 @@
     <span class="muted" id="path-saved"></span></div>
   <div>Log dell'ultimo lavoro in <code id="path-log">…</code></div>
 </div>
+</div>
+
+<div class="page" id="page-meteo">
+<main>
+  <section class="card wide">
+    <h2>Meteo — foschia e visibilità</h2>
+    <label>Modo
+      <select id="wx-mode">
+        <option value="default">default del renderer (visibilità 55 km)</option>
+        <option value="locale">meteo locale (manuale, come FG)</option>
+        <option value="metar">METAR reale per aeroporto (NOAA, come FG)</option>
+      </select>
+    </label>
+    <div class="grid3">
+      <label>Visibilità (km) <input id="wx-vis" type="number" min="0.1" max="100" step="0.1" value="55"></label>
+      <label>Temperatura (°C) <input id="wx-temp" type="number" step="0.1"></label>
+      <label>Punto di rugiada (°C) <input id="wx-dew" type="number" step="0.1"></label>
+    </div>
+    <label>ICAO aeroporto <input id="wx-icao" value="LOWI" maxlength="4" style="text-transform: uppercase"></label>
+    <div class="buttons">
+      <button id="wx-fetch" title="scarica il METAR corrente da tgftp.nws.noaa.gov">Scarica METAR</button>
+      <button id="wx-clear" title="cancella il METAR memorizzato">Pulisci METAR</button>
+    </div>
+    <label>METAR (testo FG <code>/environment/metar/data</code>)
+      <textarea id="wx-metar" rows="3" spellcheck="false" style="font-family: ui-monospace, monospace"></textarea>
+    </label>
+    <p class="hint" id="wx-info"></p>
+    <p class="hint">Le modifiche si applicano <b>subito</b> al renderer in esecuzione
+      (canale di controllo del viewer) e restano per i prossimi avvii.</p>
+    <p class="hint">La visibilità guida la foschia del renderer con la legge di
+      Koschmieder di FG (densità = -ln(0.01) / V): 55 km è l'aspetto precedente, 10 km è
+      foschia, 1 km nebbia. In modalità METAR il testo viene scaricato dalla
+      stessa fonte di FlightGear (<code>tgftp.nws.noaa.gov</code>) e aggiornato
+      all'avvio se manca o se cambia l'aeroporto. I valori viaggiano come
+      proprietà FG (<code>/environment/visibility-m</code>,
+      <code>/environment/metar/data</code>).</p>
+  </section>
+</main>
+</div>
+
+<div class="page" id="page-view">
+<main>
+  <section class="card wide">
+    <h2>View — viste dell'aereo</h2>
+    <p class="hint" id="view-page-summary">lettura viste dall'XML dell'aereo…</p>
+    <div class="buttons">
+      <button id="view-page-refresh" title="rileggi le viste dal file dell'aereo">Aggiorna</button>
+    </div>
+    <div style="overflow-x:auto">
+      <table class="routetable">
+        <thead><tr>
+          <th>Attiva</th><th>Mostra</th><th>N</th><th>Nome</th><th>Tipo</th><th>FOV</th><th>Offset (x, y, z m)</th>
+        </tr></thead>
+        <tbody id="view-page-body"></tbody>
+      </table>
+    </div>
+    <p class="hint">Le viste sono quelle dichiarate dall'XML dell'aereo (<code>/sim/view[n]</code>).
+      Solo le viste spuntate vengono scorse con <b>V</b> (Shift+V precedente);
+      <b>CTRL+V</b> riporta sempre alla vista iniziale (pilota). La selezione è salvata per aereo.</p>
+  </section>
+</main>
+</div>
+
+<div class="page" id="page-airport">
+<main>
+  <section class="card wide">
+    <h2>Airport — luci aeroportuali 3D</h2>
+    <p class="hint">Parametri persistenti per questa installazione in <code id="airport-path">…</code>.
+      Ogni modifica viene salvata nel file JSON e arriva subito al renderer in esecuzione
+      (proprietà <code>/sim/rendering/airport-lights/*</code>).</p>
+    <div class="buttons" style="align-items:center; gap:1.2rem; flex-wrap:wrap">
+      <label style="margin:0"><input type="checkbox" id="airport-enabled" checked> Luci aeroportuali attive</label>
+      <label style="margin:0" title="Stato tipico di un aeroporto trafficato: luci di pista, PAPI e avvicinamento accese anche di giorno (comando torre/PCL)"><input type="checkbox" id="airport-always-on" checked> Luci sempre accese (giorno e notte)</label>
+      <button id="airport-reload" title="rileggi il file JSON">Ricarica</button>
+    </div>
+    <h3 style="margin:.9rem 0 .2rem">Riduzione con la distanza</h3>
+    <label>Coefficiente di riduzione (per km, caduta quadratica) <span id="airport-distance-v"></span>
+      <input type="range" id="airport-distance" min="0" max="3" step="0.05" value="0.45"></label>
+    <h3 style="margin:.9rem 0 .2rem">Intensità del fascio — 5 stati</h3>
+    <div class="buttons" id="airport-intensity-buttons">
+      <button class="airport-step" data-step="0">1</button>
+      <button class="airport-step" data-step="1">2</button>
+      <button class="airport-step" data-step="2">3</button>
+      <button class="airport-step" data-step="3">4</button>
+      <button class="airport-step" data-step="4">5</button>
+    </div>
+    <table class="routetable">
+      <thead><tr><th>Stato</th><th>Valore intensità (moltiplicatore)</th></tr></thead>
+      <tbody id="airport-intensity-rows"></tbody>
+    </table>
+    <h3 style="margin:.9rem 0 .2rem">Tabella angoli — intensità per angolo (gradi)</h3>
+    <table class="routetable" id="airport-angle-table">
+      <thead><tr>
+        <th>Classe luce</th><th>Fascio verticale (°)</th>
+        <th>Azimuth (° max; 180 = omnidirezionale)</th>
+        <th>Luminosità locale (0..1, visibile dall'alto)</th>
+      </tr></thead>
+      <tbody id="airport-angle-rows"></tbody>
+    </table>
+    <h3 style="margin:.9rem 0 .2rem">Modelli 3D delle singole luci</h3>
+    <table class="routetable" id="airport-model-table">
+      <thead><tr>
+        <th>Luce</th><th>File 3D (.ac)</th><th>Tipo d'uso</th><th>Carica file</th><th></th>
+      </tr></thead>
+      <tbody id="airport-model-rows"></tbody>
+    </table>
+    <div class="buttons" style="margin-top:.4rem">
+      <button id="airport-model-add" title="aggiungi una riga per un'altra luce">Aggiungi luce</button>
+    </div>
+    <p class="hint">Per ogni luce puoi scegliere il file AC3D e il <b>tipo d'uso</b>:
+      <i>aeroporto in erba</i> (piste in erba), <i>cemento</i> (piste pavimentate),
+      <i>tipo alto</i> (luce elevata), <i>tipo piano</i> (luce incassata), <i>nessun tipo</i>
+      (fixture procedurale). I file caricati vengono salvati in
+      <code>~/.config/fgfs-renderer/airport-lights/</code> e usati subito dal renderer;
+      i nomi già presenti in <code>assets/airport-lights/</code> si possono scrivere a mano.</p>
+    <p class="hint"><b>Luci sempre accese</b>: di norma le luci di pista, PAPI e sentiero di
+      avvicinamento restano accese anche di giorno (comando torre; gli aeroporti trafficati le
+      tengono attive). Se disattivato si accendono solo di notte o con visibilità &lt; 5 km.
+      L'accensione via radio/PCL non è simulata: lo stato si comanda da questa casella o dalla
+      proprietà <code>/sim/rendering/airport-lights/always-on</code>.</p>
+    <p class="hint">Le luci rispondono all'angolo di vista con il fascio previsto dagli enti di
+      regolazione del volo (ICAO/FAA): piena intensità dentro il fascio, attenuazione fino alla
+      luminosità locale (floor) fuori fascio e dall'alto, così le luci di pista restano
+      leggermente visibili anche guardando dall'alto. Il coefficiente di distanza riduce la
+      luminosità con <code>1 / (1 + (k · km)²)</code>.</p>
+    <p class="hint" id="airport-status"></p>
+  </section>
+</main>
+</div>
+
+<div class="page" id="page-control">
+<main>
+  <section class="card wide">
+    <h2>Control — dispositivi</h2>
+    <p class="hint" id="ctl-summary">lettura dispositivi dal renderer in esecuzione…</p>
+    <div class="buttons">
+      <button id="ctl-refresh" title="rileggi subito i dispositivi dal renderer">Aggiorna</button>
+    </div>
+    <h3 style="font-size:.8rem;color:var(--muted)">Dispositivo virtuale (tab Control)</h3>
+    <div id="ctl-virtual"></div>
+    <h3 style="font-size:.8rem;color:var(--muted);margin-top:1rem">Dispositivi rilevati</h3>
+    <div id="ctl-devices"></div>
+    <div id="ctl-calibrator"></div>
+    <p class="hint">I comandi agiscono sulle proprietà <code>/controls/**</code> di FlightGear
+      (aileron, elevator, rudder, throttle, flaps, speedbrake, freni, carrello) e vengono
+      inoltrati all'FDM. Joystick Linux: mappatura FG a quattro assi. Gli endpoint remoti
+      UDP/TCP useranno la stessa porta dei dispositivi.</p>
+  </section>
+</main>
+</div>
+
+<div class="page" id="page-osm">
+<main>
+  <section class="card wide">
+    <h2>[OSM] — geografia reale da OpenStreetMap</h2>
+    <p class="hint">Tutti gli oggetti OSM forniti da FlightGear TerraSync attorno all'aereo:
+      <code>Roads/</code>, <code>Buildings/</code>, <code>Trees/</code>, <code>Pylons/</code>,
+      <code>Details/</code>, <code>Objects/</code>. Le modifiche arrivano subito al renderer in
+      esecuzione (proprietà <code>/sim/rendering/osm/*</code>) e restano memorizzate per i
+      prossimi avvii.</p>
+    <div class="buttons" style="align-items:center; gap:1.2rem; flex-wrap:wrap">
+      <label style="margin:0"><input type="checkbox" id="osm-roads" checked> Strade</label>
+      <label style="margin:0"><input type="checkbox" id="osm-railways" checked> Ferrovie</label>
+      <label style="margin:0"><input type="checkbox" id="osm-buildings" checked> Edifici</label>
+      <label style="margin:0"><input type="checkbox" id="osm-trees" checked> Alberi</label>
+      <label style="margin:0"><input type="checkbox" id="osm-pylons" checked> Elettrodotti</label>
+      <label style="margin:0"><input type="checkbox" id="osm-details" checked> Dettagli</label>
+      <label style="margin:0"><input type="checkbox" id="osm-objects" checked> Oggetti</label>
+      <label style="margin:0" title="Mesh OBJECT_*_DETAILED invece delle ROUGH"><input type="checkbox" id="osm-detailed" checked> Dettaglio</label>
+      <button id="osm-all" title="attiva tutte le categorie">Tutti</button>
+      <button id="osm-apply" title="reinvia subito i valori al renderer">Applica</button>
+    </div>
+    <p class="hint" id="osm-status"></p>
+    <h3 style="margin:0.8rem 0 0.2rem">Luci notturne (mix cromatico e densità della luce emessa)</h3>
+    <div class="grid3">
+      <label>2700 K vecchie lampade (%) <span id="night-warm-pct-v"></span>
+        <input type="range" id="night-warm-pct" min="0" max="100" step="1" value="30"></label>
+      <label>Sodio anni '60 (%) <span id="night-sodium-pct-v"></span>
+        <input type="range" id="night-sodium-pct" min="0" max="100" step="1" value="20"></label>
+      <label>LED 4500 K (%) <span id="night-led-pct-v"></span>
+        <input type="range" id="night-led-pct" min="0" max="100" step="1" value="50"></label>
+    </div>
+    <div class="grid3">
+      <label>Luminosità 2700 K (%) <span id="night-warm-br-v"></span>
+        <input type="range" id="night-warm-br" min="0" max="200" step="5" value="100"></label>
+      <label>Luminosità Sodio (%) <span id="night-sodium-br-v"></span>
+        <input type="range" id="night-sodium-br" min="0" max="200" step="5" value="100"></label>
+      <label>Luminosità LED (%) <span id="night-led-br-v"></span>
+        <input type="range" id="night-led-br" min="0" max="200" step="5" value="100"></label>
+    </div>
+    <p class="hint">Sorgente: le cartelle <code>Roads/</code>, <code>Buildings/</code>,
+      <code>Trees/</code>, <code>Pylons/</code>, <code>Details/</code>, <code>Objects/</code>
+      dello scenario FG (TerraSync). Edifici: mesh osm2city + <code>BUILDING_LIST</code>
+      procedurale; alberi: <code>TREE_LIST</code> con atlante <code>Textures/Trees/</code>;
+      elettrodotti/dettagli/oggetti: <code>OBJECT_SHARED</code>/<code>OBJECT_STATIC</code> con i
+      modelli di <code>Models/</code>. Se una cartella manca la categoria resta vuota.</p>
+  </section>
+</main>
+</div>
+
+<div class="page" id="page-debug">
+<main>
+  <section class="card wide">
+    <h2>Debug — luci attive dell'aereo</h2>
+    <p class="hint" id="lights-summary">lettura dal renderer in esecuzione…</p>
+    <div class="buttons" style="align-items:center">
+      <label style="margin:0">Intensità luci (guadagno)
+        <input id="lights-gain" type="number" min="0" max="3" step="0.05" value="0.35" style="width:6rem">
+      </label>
+      <button id="lights-gain-apply" title="applica subito al renderer in esecuzione">Applica</button>
+      <button id="lights-refresh" title="rileggi subito l'elenco dal renderer">Aggiorna</button>
+      <label style="margin:0">Sensibilità visiva (EV, log₂)
+        <input id="exposure-ev" type="number" min="-8" max="8" step="0.25" value="0" style="width:6rem">
+      </label>
+      <button id="exposure-apply" title="esposizione logaritmica in stop: +1 raddoppia la luce">Applica EV</button>
+      <label style="margin:0" title="sim/G91/gauges/phosphorescent-scale: 1 = emissione piena, 0 = spenta; si applica con UV ≥ 70% e solo con fgfs-neo">
+        Riduzione gauge UV
+        <input id="gauge-uv" type="range" min="0" max="0.5" step="0.002" value="0.0667" style="width:10rem;vertical-align:middle">
+      </label>
+      <input id="gauge-uv-num" type="number" min="0" max="1" step="0.002" value="0.0667" style="width:5.5rem">
+      <span id="gauge-uv-live" class="hint" style="margin:0"></span>
+    </div>
+    <div style="overflow-x:auto">
+      <table class="routetable dbg-table" id="lights-table">
+        <thead><tr>
+          <th>#</th><th>Nome</th><th>Tipo</th><th>Intensità</th>
+          <th>Driver (dim-factor)</th><th>Colori diff / amb / spec</th>
+          <th>Cono / raggio</th><th>Posizione</th>
+        </tr></thead>
+        <tbody id="lights-body"></tbody>
+      </table>
+    </div>
+    <p class="hint">L'elenco è quello passato al renderer in questo frame
+      (<code>&lt;light&gt;</code> del modello con <code>dim-factor</code> &gt; 0.001).
+      Intensità = valore del <code>dim-factor</code>; eff. = dopo il fattore
+      <code>FG_LIGHT_GAIN</code>. I driver sono le proprietà FG che accendono e
+      regolano ogni luce.</p>
+  </section>
+</main>
 </div>
 
 <div class="page" id="page-menu">
@@ -730,6 +1087,10 @@ function fill(s) {
   }
   $('preset').onchange = applyPreset;
   $('tile').value = s.defaults.tile;
+  $('scenery-hint').textContent = (s.world
+    ? 'Scenario di FlightGear caricato automaticamente: ' + (s.scenery_roots || []).join(' · ') +
+      (s.photoscenery ? ' (fotoscenario acceso)' : '')
+    : 'Nessuno scenario FG trovato: uso il tile BTG (imposta FG_SCENERY o ~/fgfs-scenery)');
   $('width').value = s.defaults.width;
   $('height').value = s.defaults.height;
   $('distance').value = s.defaults.distance;
@@ -775,14 +1136,103 @@ function applyMemory(m) {
   const options = m.options || {};
   flag('full', options.full);
   flag('window', options.window);
+  flag('ufo', options.ufo);
   flag('live', options.live);
   flag('physics', options.physics);
   text('stores', options.stores);
   text('fghost', options.fg_host);
+  text('fplan', options.flight_plan);
+  flag('factivate', options.activate_route);
+  flag('hud', options.hud);
+  text('hud_path', options.hud_path);
+  num('exposure-ev', options.exposure_ev);
+  setGaugeUvChoice(options.gauge_uv_scale);
+  flag('osm-roads', options.osm_roads);
+  flag('osm-railways', options.osm_railways);
+  flag('osm-buildings', options.osm_buildings);
+  flag('osm-trees', options.osm_trees);
+  flag('osm-pylons', options.osm_pylons);
+  flag('osm-details', options.osm_details);
+  flag('osm-objects', options.osm_objects);
+  flag('osm-detailed', options.osm_detailed);
+  for (const [id, val] of [
+    ['night-warm-pct', options.night_warm_pct], ['night-sodium-pct', options.night_sodium_pct],
+    ['night-led-pct', options.night_led_pct], ['night-warm-br', options.night_warm_br],
+    ['night-sodium-br', options.night_sodium_br], ['night-led-br', options.night_led_br],
+  ]) {
+    const el = $(id);
+    if (el && val != null) el.value = val;
+  }
+  syncNightLabels();
+  // `time_gmt` è memorizzato in UTC: si riporta a data + ora locale del luogo.
+  if (options.time_gmt) {
+    const utc = new Date(options.time_gmt + 'Z');
+    if (!isNaN(utc)) {
+      const local = new Date(utc.getTime() + zoneHours() * 3600 * 1000);
+      $('time-date').value = local.toISOString().slice(0, 10);
+      $('time-hour').value = local.getUTCHours();
+      $('time-minute').value = local.getUTCMinutes();
+    }
+  }
+  syncTimeGmt();
+  // Meteo: modo, visibilità/temperature manuali e METAR memorizzato.
+  const wx = m.weather || {};
+  if (typeof wx.mode === 'string' && wx.mode) $('wx-mode').value = wx.mode;
+  num('wx-vis', wx.visibility_km);
+  num('wx-temp', wx.temperature_c);
+  num('wx-dew', wx.dewpoint_c);
+  text('wx-icao', wx.icao);
+  text('wx-metar', wx.metar);
+  wxFetchedIcao = wx.fetched_icao || '';
   // la vista dipende dall'aereo: se non è (ancora) nella lista resta la orbitale
   if (typeof camera.view === 'number') {
     acMemoView = camera.view;
   }
+}
+
+/// "Ora del volo": l'utente sceglie **data e ora locale** (o una stagione), il campo
+/// `time-gmt` mostra l'UTC che sarà inviato come `/sim/time/gmt`. La zona è quella
+/// del luogo (longitudine, arrotondata all'ora), quindi l'UTC si ricava qui.
+const SEASONS = { winter: '12-21', spring: '03-21', summer: '06-21', autumn: '09-21' };
+
+function zoneHours() {
+  const lon = +( $('lon')?.value || 0 );
+  return Math.round(lon / 15);
+}
+
+function syncTimeGmt() {
+  const date = $('time-date').value;
+  if (!date) {
+    $('time-gmt').value = '';
+    $('time-note').textContent = 'ora di sistema';
+    return;
+  }
+  const hour = +( $('time-hour').value || 0 );
+  const minute = +( $('time-minute').value || 0 );
+  const [y, m, d] = date.split('-').map(Number);
+  // Ora locale → UTC: sottrai la zona del luogo.
+  const local = new Date(Date.UTC(y, m - 1, d, hour, minute, 0));
+  const utc = new Date(local.getTime() - zoneHours() * 3600 * 1000);
+  $('time-gmt').value = utc.toISOString().slice(0, 19);
+  $('time-note').textContent = `zona UTC${zoneHours() >= 0 ? '+' : ''}${zoneHours()} (longitudine)`;
+}
+
+function setSeason(season) {
+  const md = SEASONS[season];
+  if (!md) return;
+  const year = new Date().getUTCFullYear();
+  $('time-date').value = `${year}-${md}`;
+  syncTimeGmt();
+  remember();
+}
+
+function setNow() {
+  const now = new Date();
+  $('time-date').value = now.toISOString().slice(0, 10);
+  $('time-hour').value = now.getUTCHours();
+  $('time-minute').value = now.getUTCMinutes();
+  syncTimeGmt();
+  remember();
 }
 
 /// Il menù dei preset dice sempre la verità: se le coordinate non sono quelle di
@@ -813,6 +1263,21 @@ function memoryAircraft(s) {
   return key && (s.aircraft || []).some((a) => a.key === key) ? key : '';
 }
 
+/// Il meteo letto dalla tab Meteo (`POST /api/run`, memoria).
+let wxFetchedIcao = '';
+function weatherOf() {
+  const opt = (id) => $(id).value === '' ? undefined : +$(id).value;
+  return {
+    mode: $('wx-mode').value,
+    visibility_km: opt('wx-vis'),
+    temperature_c: opt('wx-temp'),
+    dewpoint_c: opt('wx-dew'),
+    icao: $('wx-icao').value.trim().toUpperCase(),
+    metar: $('wx-metar').value,
+    fetched_icao: wxFetchedIcao,
+  };
+}
+
 /// Ciò che si sta preparando, nella forma del file.
 function memoryPayload() {
   return {
@@ -839,10 +1304,33 @@ function memoryPayload() {
       full: $('full').checked,
       stores: $('stores').value,
       window: $('window').checked,
+      ufo: $('ufo').checked,
       live: $('live').checked,
       physics: $('physics').checked,
       fg_host: $('fghost').value,
+      flight_plan: $('fplan').value,
+      activate_route: $('factivate').checked,
+      hud: $('hud').checked,
+      hud_path: $('hud-path').value,
+      time_gmt: $('time-gmt').value,
+      exposure_ev: +$('exposure-ev').value || 0,
+      gauge_uv_scale: gaugeUvChoice == null ? undefined : gaugeUvChoice,
+      osm_roads: $('osm-roads').checked,
+      osm_railways: $('osm-railways').checked,
+      osm_buildings: $('osm-buildings').checked,
+      osm_trees: $('osm-trees').checked,
+      osm_pylons: $('osm-pylons').checked,
+      osm_details: $('osm-details').checked,
+      osm_objects: $('osm-objects').checked,
+      osm_detailed: $('osm-detailed').checked,
+      night_warm_pct: +$('night-warm-pct').value,
+      night_sodium_pct: +$('night-sodium-pct').value,
+      night_led_pct: +$('night-led-pct').value,
+      night_warm_br: +$('night-warm-br').value,
+      night_sodium_br: +$('night-sodium-br').value,
+      night_led_br: +$('night-led-br').value,
     },
+    weather: weatherOf(),
   };
 }
 
@@ -985,10 +1473,31 @@ function options() {
     full: $('full').checked,
     stores: $('stores').value,
     window: $('window').checked,
+    ufo: $('ufo').checked,
     live: $('live').checked,
     physics: $('physics').checked,
     view: $('view').value === '' ? null : +$('view').value,
     fg_host: $('fghost').value,
+    flight_plan: $('fplan').value,
+    activate_route: $('factivate').checked,
+    hud: $('hud').checked,
+    hud_path: $('hud-path').value,
+    time_gmt: $('time-gmt').value,
+    osm_roads: $('osm-roads').checked,
+    osm_railways: $('osm-railways').checked,
+    osm_buildings: $('osm-buildings').checked,
+    osm_trees: $('osm-trees').checked,
+    osm_pylons: $('osm-pylons').checked,
+    osm_details: $('osm-details').checked,
+    osm_objects: $('osm-objects').checked,
+    osm_detailed: $('osm-detailed').checked,
+    night_warm_pct: +$('night-warm-pct').value,
+    night_sodium_pct: +$('night-sodium-pct').value,
+    night_led_pct: +$('night-led-pct').value,
+    night_warm_br: +$('night-warm-br').value,
+    night_sodium_br: +$('night-sodium-br').value,
+    night_led_br: +$('night-led-br').value,
+    weather: weatherOf(),
   };
 }
 
@@ -1062,6 +1571,30 @@ let autoBuildStarted = false;
 /// lavoro e a dire se è andata male (il log da solo non avvisa nessuno).
 let jobWasRunning = false;
 let lastJobName = '';
+/// I file HUD di `$FG_ROOT/Huds/*.xml` (`/sim/hud/path`): la lista viene dallo
+/// stato, e la scelta fatta resta selezionata (anche dopo un refresh).
+function fillHudFiles(files) {
+  const sel = $('hud-path');
+  const want = sel.value;
+  const known = [...sel.options].map((o) => o.value);
+  for (const f of files || []) {
+    if (known.includes(f)) continue;
+    const o = document.createElement('option');
+    o.value = f;
+    o.textContent = f.replace(/^Huds\//, '');
+    sel.append(o);
+  }
+  if (want) {
+    if (![...sel.options].some((o) => o.value === want)) {
+      const o = document.createElement('option');
+      o.value = want;
+      o.textContent = want.replace(/^Huds\//, '');
+      sel.append(o);
+    }
+    sel.value = want;
+  }
+}
+
 async function refresh() {
   // Un solo giro alla volta: se una risposta tarda, i giri non si accavallano.
   if (refreshBusy) return;
@@ -1069,6 +1602,7 @@ async function refresh() {
   try {
     const s = await getJSON('/api/state');
     state = s;
+    fillHudFiles(s.hud_files);
     fill(s);
     // le viste dell'aereo si caricano una volta (e a ogni cambio aereo)
     if (!refresh.viste) { refresh.viste = true; loadViews(); }
@@ -1088,6 +1622,17 @@ async function refresh() {
     } else {
       pill.textContent = 'pronto';
       pill.className = 'pill ok';
+    }
+    // Senza finestra il render scrive un PNG: mostrarlo, altrimenti un lavoro
+    // riuscito sembra non aver fatto nulla ("il render non parte").
+    if (s.last_out && !s.running) {
+      const src = '/api/image?path=' + encodeURIComponent(s.last_out) + '&t=' + Date.now();
+      if ($('outshot').getAttribute('src') !== src) $('outshot').setAttribute('src', src);
+      $('out-wrap').hidden = false;
+      $('out-hint').textContent = 'ultimo render (PNG): ' + s.last_out +
+        ' — per la finestra interattiva spunta «finestra interattiva» qui sotto.';
+    } else {
+      $('out-wrap').hidden = true;
     }
     // La finestra resta viva a lungo: "Avvia" non si blocca più, chiede il
     // riavvio (solo una compilazione in corso lo impedisce).
@@ -1156,23 +1701,262 @@ async function refresh() {
   }
 }
 
+// --- Airport (C236): airport-lights.json, luce 3D, angoli e distanza --------
+let airport = null;
+let airportTimer = 0;
+const AIRPORT_CLASSES = [
+  ['runway', 'Pista (edge, soglia, centerline, TDZ)'],
+  ['approach', 'Avvicinamento + lampeggianti'],
+  ['papi', 'PAPI / VASI (direzione avvicinamento)'],
+  ['reil', 'REIL'],
+  ['wigwag', 'Wig-wag'],
+  ['helipad', 'Eliporto'],
+];
+function buildAirportUi() {
+  const steps = $('airport-intensity-rows');
+  if (steps && steps.children.length === 0) {
+    for (let i = 0; i < 5; i++) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>Stato ${i + 1}</td>` +
+        `<td><input type="number" class="airport-step-val" data-step="${i}" min="0" max="5" step="0.05" style="width:7rem"></td>`;
+      steps.appendChild(tr);
+    }
+  }
+  const rows = $('airport-angle-rows');
+  if (rows && rows.children.length === 0) {
+    for (const [key, label] of AIRPORT_CLASSES) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${label}</td>` +
+        `<td><input type="number" class="airport-angle" data-class="${key}" data-field="beam_deg" min="1" max="90" step="0.5" style="width:6rem"></td>` +
+        `<td><input type="number" class="airport-angle" data-class="${key}" data-field="azimuth_deg" min="1" max="180" step="1" style="width:6rem"></td>` +
+        `<td><input type="number" class="airport-angle" data-class="${key}" data-field="floor" min="0" max="1" step="0.01" style="width:6rem"></td>`;
+      rows.appendChild(tr);
+    }
+  }
+}
+function fillAirport(cfg) {
+  buildAirportUi();
+  airport = cfg;
+  $('airport-path').textContent = cfg.path || '';
+  $('airport-enabled').checked = !!cfg.enabled;
+  $('airport-always-on').checked = cfg.always_on !== false;
+  $('airport-distance').value = cfg.distance_reduction;
+  $('airport-distance-v').textContent = (+cfg.distance_reduction).toFixed(2);
+  for (let i = 0; i < 5; i++) {
+    const v = +cfg.intensity_steps[i];
+    document.querySelector(`.airport-step-val[data-step="${i}"]`).value = v;
+    const b = document.querySelector(`.airport-step[data-step="${i}"]`);
+    b.classList.toggle('primary', i === cfg.intensity_step);
+    b.textContent = `${i + 1} · ×${v.toFixed(2)}`;
+  }
+  for (const [key] of AIRPORT_CLASSES) {
+    const rule = (cfg.angles && cfg.angles[key]) || {};
+    for (const f of ['beam_deg', 'azimuth_deg', 'floor']) {
+      document.querySelector(`.airport-angle[data-class="${key}"][data-field="${f}"]`).value = rule[f];
+    }
+  }
+  renderAirportModelRows(cfg.models || []);
+}
+const AIRPORT_LIGHT_FAMILIES = [
+  ['edge', 'Laterale pista'],
+  ['centerline', 'Mezzeria / TDZ'],
+  ['threshold', 'Soglia / fine pista'],
+  ['papi', 'PAPI'],
+  ['vasi', 'VASI'],
+  ['approach', 'Avvicinamento'],
+  ['flasher', 'Lampeggiante'],
+  ['reil', 'REIL'],
+  ['wigwag', 'Wig-wag'],
+  ['helipad', 'Eliporto'],
+];
+const AIRPORT_MODEL_USES = [
+  ['erba', 'Aeroporto in erba'],
+  ['cemento', 'Cemento/asfalto'],
+  ['alto', 'Tipo alto'],
+  ['piano', 'Tipo piano'],
+  ['nessuno', 'Nessun tipo'],
+];
+function airportModelRow(m) {
+  const tr = document.createElement('tr');
+  const light = document.createElement('select');
+  light.className = 'airport-model-light';
+  for (const [key, label] of AIRPORT_LIGHT_FAMILIES) {
+    const o = document.createElement('option');
+    o.value = key; o.textContent = label; light.appendChild(o);
+  }
+  light.value = m.light || 'edge';
+  const file = document.createElement('input');
+  file.type = 'text'; file.className = 'airport-model-file';
+  file.value = m.file || ''; file.placeholder = 'es. edge.ac'; file.style.width = '10rem';
+  const use = document.createElement('select');
+  use.className = 'airport-model-use';
+  for (const [key, label] of AIRPORT_MODEL_USES) {
+    const o = document.createElement('option');
+    o.value = key; o.textContent = label; use.appendChild(o);
+  }
+  use.value = m.use_type || 'nessuno';
+  const upload = document.createElement('input');
+  upload.type = 'file'; upload.accept = '.ac'; upload.style.width = '10rem';
+  upload.onchange = async () => {
+    const f = upload.files && upload.files[0];
+    if (!f) return;
+    const text = await f.text();
+    const data = await post('/api/airport/model', { name: f.name, content: text });
+    if (data.error) return;
+    file.value = data.name;
+    if (use.value === 'nessuno' && /grass|erba|cone/i.test(f.name)) use.value = 'erba';
+    await applyAirport();
+    $('airport-status').textContent = 'modello caricato: ' + data.path;
+  };
+  const remove = document.createElement('button');
+  remove.type = 'button'; remove.textContent = 'Rimuovi';
+  remove.onclick = async () => {
+    tr.remove();
+    await applyAirport();
+  };
+  for (const el of [light, file, use, upload, remove]) {
+    const td = document.createElement('td');
+    td.appendChild(el); tr.appendChild(td);
+  }
+  return tr;
+}
+function renderAirportModelRows(models) {
+  const rows = [...document.querySelectorAll('#airport-model-rows tr')];
+  const want = models || [];
+  const sameShape = rows.length === want.length &&
+    rows.every((tr, i) => tr.querySelector('.airport-model-light').value === (want[i].light || 'edge'));
+  if (sameShape) {
+    rows.forEach((tr, i) => {
+      const file = tr.querySelector('.airport-model-file');
+      const use = tr.querySelector('.airport-model-use');
+      if (file.value !== (want[i].file || '')) file.value = want[i].file || '';
+      if (use.value !== (want[i].use_type || 'nessuno')) use.value = want[i].use_type || 'nessuno';
+    });
+    return;
+  }
+  const body = $('airport-model-rows');
+  body.innerHTML = '';
+  for (const m of want) body.appendChild(airportModelRow(m));
+}
+function modelsFromUi() {
+  return [...document.querySelectorAll('#airport-model-rows tr')].map((tr) => ({
+    light: tr.querySelector('.airport-model-light').value,
+    file: tr.querySelector('.airport-model-file').value.trim(),
+    use_type: tr.querySelector('.airport-model-use').value,
+  }));
+}
+async function loadAirport() {
+  const r = await fetch('/api/airport', { cache: 'no-store' });
+  const cfg = await r.json().catch(() => null);
+  if (!cfg || cfg.error) return;
+  fillAirport(cfg);
+}
+function airportFromUi() {
+  const cfg = {
+    version: 1,
+    enabled: $('airport-enabled').checked,
+    always_on: $('airport-always-on').checked,
+    brightness: airport ? airport.brightness : 1.0,
+    intensity_step: airport ? airport.intensity_step : 2,
+    intensity_steps: [],
+    distance_reduction: +$('airport-distance').value,
+    angles: {},
+    models: modelsFromUi(),
+  };
+  for (let i = 0; i < 5; i++) {
+    cfg.intensity_steps.push(+document.querySelector(`.airport-step-val[data-step="${i}"]`).value);
+  }
+  for (const [key] of AIRPORT_CLASSES) {
+    const get = (f) => +document.querySelector(`.airport-angle[data-class="${key}"][data-field="${f}"]`).value;
+    cfg.angles[key] = {
+      beam_deg: get('beam_deg'),
+      azimuth_deg: get('azimuth_deg'),
+      floor: get('floor'),
+    };
+  }
+  return cfg;
+}
+async function applyAirport() {
+  const cfg = airportFromUi();
+  const data = await post('/api/airport', cfg);
+  if (data.error) return;
+  fillAirport({ ...(data.settings || cfg), path: data.path, intensity_step: cfg.intensity_step });
+  $('airport-status').textContent = 'salvato in ' + data.path +
+    (data.live ? ' · applicato al renderer' : ' · renderer non in esecuzione');
+}
+function scheduleAirport() {
+  $('airport-distance-v').textContent = (+$('airport-distance').value).toFixed(2);
+  clearTimeout(airportTimer);
+  airportTimer = setTimeout(applyAirport, 150);
+}
+document.querySelectorAll('.airport-step').forEach((btn) => {
+  btn.onclick = () => {
+    const cfg = airportFromUi();
+    cfg.intensity_step = +btn.dataset.step;
+    fillAirport({ ...cfg, path: airport ? airport.path : '' });
+    applyAirport();
+  };
+});
+$('page-airport').addEventListener('input', scheduleAirport);
+$('page-airport').addEventListener('change', scheduleAirport);
+$('airport-reload').onclick = loadAirport;
+$('airport-model-add').onclick = () => {
+  const cfg = airportFromUi();
+  cfg.models.push({ light: 'edge', file: '', use_type: 'nessuno' });
+  fillAirport({ ...cfg, path: airport ? airport.path : '' });
+  applyAirport();
+};
+loadAirport();
+
 // ---------------------------------------------------------------------------
 // Tab
 // ---------------------------------------------------------------------------
 function showTab(which) {
-  const prop = which === 'prop';
-  const menus = which === 'menu';
-  $('tab-volo').classList.toggle('on', !prop && !menus);
-  $('tab-menu').classList.toggle('on', menus);
-  $('tab-prop').classList.toggle('on', prop);
-  $('page-volo').classList.toggle('on', !prop && !menus);
-  $('page-menu').classList.toggle('on', menus);
-  $('page-prop').classList.toggle('on', prop);
-  if (prop) loadProps();
-  if (menus) { loadMenu(); loadPanelStrip(); }
+  for (const p of ['volo', 'menu', 'prop', 'meteo', 'view', 'airport', 'control', 'osm', 'debug']) {
+    document.getElementById('tab-' + p).classList.toggle('on', p === which);
+    document.getElementById('page-' + p).classList.toggle('on', p === which);
+  }
+  if (which === 'prop') loadProps();
+  if (which === 'menu') { loadMenu(); loadPanelStrip(); }
+  if (which === 'view') loadViewManager();
+  if (which === 'airport') loadAirport();
+  if (which === 'control') openControl();
+  if (which === 'debug') { refreshLights(); refreshGaugeUv(); }
 }
 $('tab-volo').onclick = () => showTab('volo');
 $('tab-prop').onclick = () => showTab('prop');
+$('tab-meteo').onclick = () => showTab('meteo');
+$('tab-view').onclick = () => showTab('view');
+$('tab-airport').onclick = () => showTab('airport');
+$('tab-control').onclick = () => showTab('control');
+$('tab-osm').onclick = () => showTab('osm');
+$('tab-debug').onclick = () => showTab('debug');
+
+// Meteo: scarica il METAR reale (server-side, nessun CORS) e riempie i campi.
+$('wx-fetch').onclick = async () => {
+  const icao = $('wx-icao').value.trim().toUpperCase();
+  $('wx-info').textContent = 'scarico il METAR di ' + icao + '…';
+  const data = await post('/api/metar', { icao });
+  if (data.error) { $('wx-info').textContent = data.error; return; }
+  $('wx-mode').value = 'metar';
+  $('wx-icao').value = data.icao;
+  $('wx-metar').value = data.metar;
+  if (data.visibility_km != null) $('wx-vis').value = data.visibility_km;
+  if (data.temperature_c != null) $('wx-temp').value = data.temperature_c;
+  if (data.dewpoint_c != null) $('wx-dew').value = data.dewpoint_c;
+  wxFetchedIcao = data.icao;
+  $('wx-info').textContent = 'METAR ' + data.icao + ': visibilità ' +
+    (data.visibility_m != null ? data.visibility_m + ' m' : '?') + ', ' +
+    (data.temperature_c != null ? data.temperature_c + '°C' : '?') + ' / ' +
+    (data.dewpoint_c != null ? data.dewpoint_c + '°C' : '?');
+  remember();
+};
+$('wx-clear').onclick = () => {
+  $('wx-metar').value = '';
+  wxFetchedIcao = '';
+  $('wx-info').textContent = '';
+  remember();
+};
 
 // ---------------------------------------------------------------------------
 // Menù: barra di sistema + menù dell'aereo (stessi dati di FG)
@@ -1856,13 +2640,941 @@ for (const id of ['path-memory', 'path-log']) {
 // Ogni modifica dei campi di preparazione finisce in `launcher-memory.json`
 // (debounce dentro `remember()`), così il launcher si riapre com'era.
 document.addEventListener('input', (e) => {
-  if (e.target?.closest?.('#page-volo')) remember();
+  if (e.target?.closest?.('#page-volo, #page-meteo')) remember();
 });
 document.addEventListener('change', (e) => {
-  if (e.target?.closest?.('#page-volo')) remember();
+  if (e.target?.closest?.('#page-volo, #page-meteo')) remember();
 });
+// "Ora del volo": i tre pulsanti scrivono il campo, che poi viaggia come
+// `/sim/time/gmt` (`fgviewer/src/ephemeris.rs` ne ricava il sole).
+$('time-now')?.addEventListener('click', setNow);
+$('time-season')?.addEventListener('change', (e) => setSeason(e.target.value));
+for (const id of ['time-date', 'time-hour', 'time-minute', 'lon']) {
+  $(id)?.addEventListener('change', () => { syncTimeGmt(); remember(); });
+}
 
 refresh();
+
+// --- Rotta (`/api/route`, A19): il piano vive nel viewer -------------------
+async function refreshRoute() {
+  if (!$('route-legs')) return;
+  const data = await getJSON('/api/route');
+  const legs = data.legs || [];
+  const body = $('route-legs');
+  body.innerHTML = '';
+  for (let i = 0; i < legs.length; i++) {
+    const l = legs[i];
+    const tr = document.createElement('tr');
+    if (data.live && i === data.current) tr.className = 'active-leg';
+    const cells = [
+      String(i),
+      l.id || '',
+      (l.along_nm || 0).toFixed(1) + ' nm',
+      l.altitude_ft === null || l.altitude_ft === undefined ? '—' : Math.round(l.altitude_ft) + ' ft',
+    ];
+    for (const text of cells) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+  if (!data.live) {
+    $('route-summary').textContent = 'nessun viewer in esecuzione: la rotta la pubblica il renderer';
+  } else if (!data.num) {
+    $('route-summary').textContent = 'rotta vuota';
+  } else {
+    const ete = data.ete_s || 0;
+    const hh = Math.floor(ete / 3600), mm = Math.floor((ete % 3600) / 60);
+    // The remaining distance is only meaningful on an active route (FG's
+    // `update` writes it while a leg is current).
+    let text = `${data.num} leghe · ${(data.total_nm || 0).toFixed(1)} nm`;
+    if (data.active) {
+      text += ` · mancano ${(data.remaining_nm || 0).toFixed(1)} nm · ` +
+        `ETE ${hh}:${String(mm).padStart(2, '0')} · wp ${data.current}`;
+    } else {
+      text += ' · non attiva';
+    }
+    $('route-summary').textContent = text;
+  }
+  $('route-append').disabled = !data.live;
+  $('route-activate').disabled = !data.live;
+  $('route-next').disabled = !data.live;
+  $('route-clear').disabled = !data.live;
+}
+
+async function routePost(body) {
+  const data = await post('/api/route', body);
+  await refreshRoute();
+  return data;
+}
+
+$('route-append').onclick = () => {
+  const text = $('route-input').value.trim();
+  if (!text) return;
+  routePost({ route: text }).then(() => { $('route-input').value = ''; });
+};
+$('route-activate').onclick = () => routePost({ action: 'activate' });
+$('route-next').onclick = () => routePost({ action: 'next' });
+$('route-clear').onclick = () => routePost({ action: 'clear' });
+$('route-reload').onclick = refreshRoute;
+refreshRoute();
+setInterval(refreshRoute, 2000);
+
+// --- View: viste dell'aereo e selezione di quelle percorse da V -----------
+async function loadViewManager() {
+  const summary = $('view-page-summary');
+  const body = $('view-page-body');
+  if (!body) return;
+  const aircraft = $('aircraft').value;
+  if (!aircraft) {
+    summary.textContent = 'nessun aereo selezionato';
+    body.innerHTML = '';
+    return;
+  }
+  let data;
+  try {
+    data = await getJSON('/api/views?aircraft=' + encodeURIComponent(aircraft));
+  } catch (e) {
+    summary.textContent = 'launcher non raggiungibile';
+    return;
+  }
+  if (data.error) {
+    summary.textContent = data.error;
+    body.innerHTML = '';
+    return;
+  }
+  const views = data.views || [];
+  body.innerHTML = '';
+  const save = async (live) => {
+    const enabled = [...body.querySelectorAll('input[type=checkbox]')]
+      .filter((c) => c.checked)
+      .map((c) => Number(c.dataset.number));
+    try {
+      const res = await post('/api/views', { aircraft, enabled });
+      summary.textContent = `${views.length} viste · ${enabled.length} attive per V` +
+        (res.live ? ' · applicato al renderer' : ' · salvato (renderer non in esecuzione)');
+    } catch (e) {
+      summary.textContent = 'salvataggio viste non riuscito';
+    }
+  };
+  for (const v of views) {
+    const tr = document.createElement('tr');
+    if (v.number === data.current) tr.className = 'active-leg';
+    const c0 = document.createElement('td');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.number = String(v.number);
+    cb.checked = !!v.enabled;
+    cb.addEventListener('change', () => save(true));
+    c0.appendChild(cb);
+    tr.appendChild(c0);
+    const cShow = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.textContent = v.number === data.current ? '● in uso' : 'Vedi';
+    btn.title = 'mostra questa vista nel renderer in esecuzione';
+    btn.onclick = async () => {
+      await post('/api/views', { aircraft, show: v.number });
+      await loadViewManager();
+    };
+    cShow.appendChild(btn);
+    tr.appendChild(cShow);
+    const cell = (text) => {
+      const td = document.createElement('td');
+      td.textContent = text;
+      tr.appendChild(td);
+    };
+    cell(String(v.number));
+    cell(v.name || (v.internal ? 'cabina' : 'esterna'));
+    cell((v.internal ? 'interna' : 'esterna') + (v.from_model ? ' (from-model)' : ''));
+    cell(Math.round(v.fov_deg) + '°');
+    cell((v.offset || []).map((x) => Number(x).toFixed(2)).join(', '));
+    body.appendChild(tr);
+  }
+  const active = views.filter((v) => v.enabled).length;
+  summary.textContent = `${views.length} viste · ${active} attive per V` +
+    (data.current != null ? ` · vista attuale ${data.current}` : '') +
+    (views.length ? '' : ' (nessuna vista nel file XML)');
+}
+$('view-page-refresh').onclick = loadViewManager;
+
+// --- Control: dispositivi FGFS (SSE push + comandi persistenti) ----------
+let ctlVirtualBuilt = false;
+let ctlVirtualSig = '';
+let ctlTimers = {};
+let ctlPending = {};
+let ctlSelected = '';
+let ctlUserSelected = false;
+let ctlLastData = null;
+let ctlSource = null;
+let ctlDeviceSig = '';
+let ctlDeviceRefs = new Map();
+let ctlCalSig = '';
+let ctlCalRefs = null;
+let ctlButtonPrev = new Map();
+let ctlButtonStatePrev = new Map();
+let ctlButtonFlash = new Map();
+let ctlAxisPrev = new Map();
+let ctlAxisFlash = new Map();
+// 10% of an analog axis full travel (-1..1 = 2.0): smaller changes/joystick
+// noise do not flash the calibrator row.
+const CTL_AXIS_FLASH_STEP = 0.2;
+function noteButtons(devices, now) {
+  for (const d of devices) {
+    if (d.kind === 'virtual') continue;
+    for (const a of (d.axes || [])) {
+      const key = 'axis:' + d.id + ':' + a.id;
+      const v = Number(a.value);
+      const was = ctlAxisPrev.get(key);
+      if (was !== undefined && Math.abs(v - was) >= CTL_AXIS_FLASH_STEP) {
+        ctlAxisFlash.set(key, now + 2000);
+      }
+      ctlAxisPrev.set(key, v);
+    }
+    for (const b of (d.buttons || [])) {
+      const key = d.id + ':' + b.id;
+      const v = !!b.value;
+      const st = Number(b.state ?? 0);
+      const was = ctlButtonPrev.get(key);
+      const wasSt = ctlButtonStatePrev.get(key);
+      if ((was === undefined ? v : was !== v) ||
+          (wasSt !== undefined && wasSt !== st)) {
+        ctlButtonFlash.set(key, now + 2000);
+      }
+      ctlButtonPrev.set(key, v);
+      ctlButtonStatePrev.set(key, st);
+    }
+  }
+}
+function flashActive(map, key) {
+  const until = map.get(key);
+  if (!until) return false;
+  if (performance.now() > until) {
+    map.delete(key);
+    return false;
+  }
+  return true;
+}
+function buttonFlash(key) {
+  return flashActive(ctlButtonFlash, key);
+}
+function axisFlash(key) {
+  return flashActive(ctlAxisFlash, key);
+}
+
+function ctlPost(body) {
+  return post('/api/control', body).catch(() => null);
+}
+function ctlLine(device, rest) {
+  return ctlPost({ line: 'control ' + device + ' ' + rest });
+}
+
+function buildVirtual(dev) {
+  const box = $('ctl-virtual');
+  box.innerHTML = '';
+  const axes = document.createElement('div');
+  axes.className = 'ctl-axes';
+  for (const a of (dev.axes || [])) {
+    const label = document.createElement('label');
+    label.className = 'ctl-axis';
+    const name = document.createElement('span');
+    name.textContent = a.name || a.id;
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.id = 'ctl-axis-' + a.id;
+    input.min = a.min; input.max = a.max; input.step = 0.01;
+    input.value = a.value;
+    const out = document.createElement('output');
+    out.id = 'ctl-axis-val-' + a.id;
+    out.textContent = Number(a.value).toFixed(2);
+    input.addEventListener('input', () => {
+      out.textContent = Number(input.value).toFixed(2);
+      ctlPending[a.id] = Number(input.value);
+      // Throttle while dragging (33 Hz): the command goes out before release.
+      if (!ctlTimers[a.id]) {
+        ctlTimers[a.id] = setTimeout(() => {
+          ctlTimers[a.id] = null;
+          ctlPost({ device: 'virtual', axis: a.id, value: ctlPending[a.id] });
+        }, 30);
+      }
+    });
+    label.append(name, input, out);
+    axes.appendChild(label);
+  }
+  box.appendChild(axes);
+  const buttons = document.createElement('div');
+  buttons.className = 'ctl-buttons';
+  for (const b of (dev.buttons || [])) {
+    const label = document.createElement('label');
+    label.className = 'row';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.id = 'ctl-btn-' + b.id;
+    input.checked = !!b.value;
+    input.addEventListener('change', () => {
+      ctlPost({ device: 'virtual', control: b.id, value: input.checked ? 1 : 0 });
+      label.classList.add('flash');
+      setTimeout(() => label.classList.remove('flash'), 2000);
+    });
+    const span = document.createElement('span');
+    span.textContent = b.name || b.id;
+    label.append(input, span);
+    buttons.appendChild(label);
+  }
+  box.appendChild(buttons);
+}
+function updateVirtual(dev) {
+  for (const a of (dev.axes || [])) {
+    const input = document.getElementById('ctl-axis-' + a.id);
+    const out = document.getElementById('ctl-axis-val-' + a.id);
+    if (!input) continue;
+    if (document.activeElement !== input) input.value = a.value;
+    if (out) out.textContent = Number(a.value).toFixed(2);
+  }
+  for (const b of (dev.buttons || [])) {
+    const input = document.getElementById('ctl-btn-' + b.id);
+    if (input && document.activeElement !== input) input.checked = !!b.value;
+  }
+}
+
+function ctlCalInput(device, idx, field, value, step) {
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.className = 'num';
+  input.step = step;
+  input.value = Number(value).toFixed(2);
+  input.addEventListener('change', () => {
+    const v = Number(input.value);
+    if (isFinite(v)) ctlLine(device, 'cal axis ' + idx + ' ' + field + ' ' + v);
+  });
+  return input;
+}
+function ctlLabel(text, el) {
+  const l = document.createElement('label');
+  l.style.display = 'inline-flex';
+  l.style.alignItems = 'center';
+  l.style.gap = '.15rem';
+  l.style.margin = '0 .35rem 0 0';
+  l.style.fontSize = '.72rem';
+  l.style.color = 'var(--muted)';
+  const s = document.createElement('span');
+  s.textContent = text;
+  l.append(s, el);
+  return l;
+}
+function buildCalibrator(dev, data) {
+  const box = $('ctl-calibrator');
+  box.innerHTML = '';
+  const cal = document.createElement('div');
+  cal.className = 'ctl-cal';
+  const h = document.createElement('h3');
+  h.textContent = 'Calibratore — ' + (dev.name || dev.id);
+  cal.appendChild(h);
+  const rowbtns = document.createElement('div');
+  rowbtns.className = 'rowbtns';
+  const mkBtn = (label, rest) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = () => ctlLine(dev.id, rest);
+    return b;
+  };
+  rowbtns.append(
+    mkBtn('Avvia cattura', 'calibrate start'),
+    mkBtn('Applica min/max', 'calibrate apply'),
+    mkBtn('Annulla cattura', 'calibrate stop'),
+  );
+  const status = document.createElement('span');
+  status.className = 'cap';
+  rowbtns.appendChild(status);
+  cal.appendChild(rowbtns);
+  const table = document.createElement('table');
+  table.className = 'routetable dbg-table';
+  table.innerHTML = '<thead><tr><th>Funzione</th><th>Live</th><th>Azione</th><th>Calibrazione (curva)</th></tr></thead>';
+  const body = document.createElement('tbody');
+  const acts = data.actions || { axes: [], buttons: [] };
+  const propActs = data.property_actions || [];
+  const axisRows = new Map();
+  for (const a of (dev.axes || [])) {
+    const idx = String(a.id || '').replace(/^axis/, '');
+    const tr = document.createElement('tr');
+    const c0 = document.createElement('td'); c0.className = 'dbg-mono'; c0.textContent = a.name || a.id;
+    const c1 = document.createElement('td'); c1.className = 'dbg-mono';
+    const c2 = document.createElement('td');
+    const sel = document.createElement('select');
+    const none = document.createElement('option'); none.value = 'none'; none.textContent = '— non associato —';
+    sel.appendChild(none);
+    for (const act of (acts.axes || [])) {
+      const o = document.createElement('option');
+      o.value = act.id;
+      o.textContent = `${act.label} (${act.path})`;
+      sel.appendChild(o);
+    }
+    sel.addEventListener('change', () => ctlLine(dev.id, 'cal axis ' + idx + ' action ' + sel.value));
+    c2.appendChild(sel);
+    const c3 = document.createElement('td');
+    const ca = a.cal || { min: -1, center: 0, max: 1, deadzone: 0.05, exponent: 1, invert: false };
+    const inputs = {
+      min: ctlCalInput(dev.id, idx, 'min', ca.min, 0.01),
+      center: ctlCalInput(dev.id, idx, 'center', ca.center, 0.01),
+      max: ctlCalInput(dev.id, idx, 'max', ca.max, 0.01),
+      deadzone: ctlCalInput(dev.id, idx, 'deadzone', ca.deadzone, 0.01),
+      exponent: ctlCalInput(dev.id, idx, 'exponent', ca.exponent, 0.1),
+    };
+    const inv = document.createElement('input');
+    inv.type = 'checkbox';
+    inv.checked = !!ca.invert;
+    inv.addEventListener('change', () => ctlLine(dev.id, 'cal axis ' + idx + ' invert ' + (inv.checked ? 1 : 0)));
+    c3.append(
+      ctlLabel('min', inputs.min),
+      ctlLabel('centro', inputs.center),
+      ctlLabel('max', inputs.max),
+      ctlLabel('dead', inputs.deadzone),
+      ctlLabel('expo', inputs.exponent),
+      ctlLabel('invert', inv),
+    );
+    tr.append(c0, c1, c2, c3);
+    if (axisFlash('axis:' + dev.id + ':' + a.id)) tr.className = 'flash';
+    body.appendChild(tr);
+    axisRows.set(idx, { live: c1, sel, inputs, inv, tr });
+  }
+  const buttonRows = new Map();
+  for (const b of (dev.buttons || [])) {
+    const idx = String(b.id || '').replace(/^button/, '');
+    const tr = document.createElement('tr');
+    const c0 = document.createElement('td'); c0.className = 'dbg-mono'; c0.textContent = b.name || b.id;
+    const c1 = document.createElement('td'); c1.className = 'dbg-mono';
+    const c2 = document.createElement('td');
+    const sel = document.createElement('select');
+    const none = document.createElement('option'); none.value = 'none'; none.textContent = '— non associato —';
+    sel.appendChild(none);
+    for (const act of (acts.buttons || [])) {
+      const o = document.createElement('option'); o.value = act.id; o.textContent = act.label; sel.appendChild(o);
+    }
+    if (propActs.length) {
+      const grp = document.createElement('optgroup'); grp.label = 'proprietà /controls/**';
+      for (const path of propActs) {
+        const o = document.createElement('option'); o.value = 'prop:' + path; o.textContent = path; grp.appendChild(o);
+      }
+      sel.appendChild(grp);
+    }
+    sel.addEventListener('change', () => ctlLine(dev.id, 'cal button ' + idx + ' ' + sel.value));
+    c2.appendChild(sel);
+    const c3 = document.createElement('td');
+    const bist = document.createElement('input');
+    bist.type = 'checkbox';
+    bist.checked = b.mode === 'bistable';
+    bist.addEventListener('change', () => ctlLine(
+      dev.id, 'cal button ' + idx + ' mode ' + (bist.checked ? 'bistable' : 'momentary')));
+    const multi = document.createElement('input');
+    multi.type = 'checkbox';
+    multi.checked = b.mode === 'multistate';
+    multi.addEventListener('change', () => ctlLine(
+      dev.id, 'cal button ' + idx + ' mode ' + (multi.checked ? 'multistate' : 'momentary')));
+    const initSel = document.createElement('select');
+    for (let n = 0; n <= 5; n++) {
+      const o = document.createElement('option');
+      o.value = String(n);
+      o.textContent = String(n);
+      initSel.appendChild(o);
+    }
+    initSel.value = String(b.initial_state ?? 0);
+    initSel.addEventListener('change', () => ctlLine(
+      dev.id, 'cal button ' + idx + ' initial ' + initSel.value));
+    const stateBtn = document.createElement('button');
+    stateBtn.textContent = 'Test stato (' + (b.state ?? 0) + ')';
+    stateBtn.title = 'clic = avanza di uno stato; doppio clic rapido = torna allo stato iniziale';
+    const clickRef = { last: 0 };
+    stateBtn.onclick = () => {
+      const now = performance.now();
+      if (now - clickRef.last < 400) {
+        clickRef.last = 0;
+        ctlLine(dev.id, 'cal button ' + idx + ' reset');
+      } else {
+        clickRef.last = now;
+        ctlLine(dev.id, 'cal button ' + idx + ' step');
+      }
+    };
+    c3.append(
+      ctlLabel('Bistabile', bist),
+      ctlLabel('Multistato 0..5', multi),
+      ctlLabel('Stato iniziale', initSel),
+      stateBtn,
+    );
+    tr.append(c0, c1, c2, c3);
+    body.appendChild(tr);
+    const trRef = { live: c1, sel, tr, bist, multi, initSel, stateBtn };
+    if (buttonFlash(dev.id + ':' + b.id)) tr.className = 'flash';
+    buttonRows.set(idx, trRef);
+  }
+  if (!body.children.length) {
+    const tr = document.createElement('tr'); const td = document.createElement('td');
+    td.colSpan = 4; td.textContent = 'nessuna funzione rilevata (muovi un asse o premi un pulsante)';
+    tr.appendChild(td); body.appendChild(tr);
+  }
+  table.appendChild(body);
+  cal.appendChild(table);
+  box.appendChild(cal);
+  ctlCalRefs = { status, axes: axisRows, buttons: buttonRows };
+}
+function updateCalibrator(dev) {
+  if (!ctlCalRefs) return;
+  ctlCalRefs.status.textContent = dev.capturing ? '● cattura in corso: muovi gli assi' : '';
+  for (const a of (dev.axes || [])) {
+    const idx = String(a.id || '').replace(/^axis/, '');
+    const ref = ctlCalRefs.axes.get(idx);
+    if (!ref) continue;
+    ref.tr.classList.toggle('flash', axisFlash('axis:' + dev.id + ':' + a.id));
+    ref.live.textContent = Number(a.value).toFixed(3) +
+      (dev.capturing && a.raw_min != null
+        ? ` [${Number(a.raw_min).toFixed(2)}..${Number(a.raw_max).toFixed(2)}]` : '');
+    if (document.activeElement !== ref.sel) ref.sel.value = a.action || 'none';
+    const ca = a.cal;
+    if (ca) {
+      for (const key of ['min', 'center', 'max', 'deadzone', 'exponent']) {
+        const inp = ref.inputs[key];
+        if (inp && document.activeElement !== inp) inp.value = Number(ca[key]).toFixed(2);
+      }
+      if (document.activeElement !== ref.inv) ref.inv.checked = !!ca.invert;
+    }
+  }
+  for (const b of (dev.buttons || [])) {
+    const idx = String(b.id || '').replace(/^button/, '');
+    const ref = ctlCalRefs.buttons.get(idx);
+    if (!ref) continue;
+    ref.live.textContent = (b.value ? 'premuto' : '0') + ' · stato ' + (b.state ?? 0);
+    ref.tr.classList.toggle('flash', buttonFlash(dev.id + ':' + b.id));
+    if (ref.bist && document.activeElement !== ref.bist) ref.bist.checked = b.mode === 'bistable';
+    if (ref.multi && document.activeElement !== ref.multi) ref.multi.checked = b.mode === 'multistate';
+    if (ref.initSel && document.activeElement !== ref.initSel) {
+      ref.initSel.value = String(b.initial_state ?? 0);
+    }
+    if (ref.stateBtn) ref.stateBtn.textContent = 'Test stato (' + (b.state ?? 0) + ')';
+    if (document.activeElement !== ref.sel) {
+      const want = b.action || 'none';
+      ref.sel.value = want;
+      if (ref.sel.value !== want) ref.sel.value = 'none';
+    }
+  }
+}
+function calibratorSignature(dev, data) {
+  const axes = (dev.axes || []).map((a) => a.id).join(',');
+  const buttons = (dev.buttons || []).map((b) => b.id).join(',');
+  const acts = ((data.actions || {}).axes || []).map((a) => a.id).join(',');
+  const props = (data.property_actions || []).join(',');
+  return dev.id + '|' + axes + '|' + buttons + '|' + acts + '|' + props;
+}
+function updateDevices(devices) {
+  const box = $('ctl-devices');
+  const sig = devices.filter((d) => d.kind !== 'virtual').map((d) => d.id + '|' + d.kind).join(';');
+  if (sig !== ctlDeviceSig) {
+    box.innerHTML = '';
+    ctlDeviceRefs = new Map();
+    for (const d of devices) {
+      if (d.kind === 'virtual') continue;
+      const card = document.createElement('div');
+      card.className = 'ctl-device';
+      const head = document.createElement('div');
+      head.style.display = 'flex';
+      head.style.alignItems = 'center';
+      head.style.gap = '.6rem';
+      const strong = document.createElement('strong');
+      strong.textContent = d.name || d.id;
+      const pick = document.createElement('button');
+      pick.onclick = () => {
+        ctlSelected = d.id;
+        ctlUserSelected = true;
+        ctlCalSig = '';
+        applyControlData(ctlLastData);
+      };
+      head.append(strong, pick);
+      const meta = document.createElement('div');
+      meta.className = 'k dbg-mono';
+      const vals = document.createElement('div');
+      vals.className = 'dbg-mono dbg-dim';
+      const bits = document.createElement('div');
+      bits.className = 'ctl-bits';
+      for (const b of (d.buttons || [])) {
+        const bit = document.createElement('span');
+        bit.className = 'ctl-bit';
+        bit.textContent = String(b.id || '').replace(/^button/, 'B');
+        bits.appendChild(bit);
+      }
+      card.append(head, meta, vals, bits);
+      box.appendChild(card);
+      ctlDeviceRefs.set(d.id, { card, meta, vals, bits, pick });
+    }
+    ctlDeviceSig = sig;
+  }
+  for (const d of devices) {
+    if (d.kind === 'virtual') continue;
+    const ref = ctlDeviceRefs.get(d.id);
+    if (!ref) continue;
+    ref.card.classList.toggle('selected', ctlSelected === d.id);
+    ref.pick.textContent = ctlSelected === d.id ? 'Selezionato' : 'Calibra';
+    ref.meta.textContent = `${d.kind} · ${d.transport}` +
+      (d.path ? ` · ${d.path}` : '') +
+      (d.status ? ` · ${d.status}` : '');
+    const axes = d.axes || [], buttons = d.buttons || [];
+    ref.vals.textContent = axes.length
+      ? axes.map((a) => `${a.id}=${Number(a.value).toFixed(2)}`).join('  ')
+      : '';
+    let anyFlash = false;
+    if (ref.bits) {
+      buttons.forEach((b, i) => {
+        const bit = ref.bits.children[i];
+        if (!bit) return;
+        const flash = buttonFlash(d.id + ':' + b.id);
+        if (flash) anyFlash = true;
+        bit.classList.toggle('on', !!b.value);
+        bit.classList.toggle('flash', flash);
+      });
+    }
+    ref.card.classList.toggle('btn-flash', anyFlash);
+  }
+}
+function applyControlData(data) {
+  if (!data) return;
+  const summary = $('ctl-summary');
+  if (!data.live) {
+    // Keep the last snapshot visible while the renderer restarts (it used to
+    // wipe the calibrator/devices and look "disappeared" until the next start).
+    summary.textContent = ctlLastData
+      ? 'renderer non in esecuzione — ultimo stato mostrato: premi Avvia renderer'
+      : 'nessun renderer in esecuzione: premi Avvia renderer per gestire i dispositivi';
+    return;
+  }
+  if (data.error) {
+    summary.textContent = 'errore dal renderer: ' + data.error;
+    return;
+  }
+  const devices = data.devices || [];
+  noteButtons(devices, performance.now());
+  const virt = devices.find((d) => d.kind === 'virtual');
+  const virtSig = virt
+    ? (virt.axes || []).map((a) => a.id).join(',') + '|' + (virt.buttons || []).map((b) => b.id).join(',')
+    : '';
+  if (virt && (!ctlVirtualBuilt || ctlVirtualSig !== virtSig)) {
+    buildVirtual(virt);
+    ctlVirtualBuilt = true;
+    ctlVirtualSig = virtSig;
+  } else if (virt) {
+    updateVirtual(virt);
+  }
+  const exists = devices.some((d) => d.id === ctlSelected);
+  if (!exists) {
+    ctlUserSelected = false;
+    ctlCalSig = '';
+  }
+  const joystick = devices.find((d) => d.kind === 'joystick');
+  // Auto-selection prefers the joystick: if a first frame (e.g. during a
+  // viewer restart) only had a keyboard, switch to the X52 when it appears.
+  if (!ctlUserSelected && joystick && ctlSelected !== joystick.id) {
+    ctlSelected = joystick.id;
+    ctlCalSig = '';
+  } else if (!ctlSelected) {
+    const other = devices.find((d) => d.kind !== 'virtual');
+    ctlSelected = joystick ? joystick.id : (other ? other.id : '');
+    ctlCalSig = '';
+  }
+  updateDevices(devices);
+  const selected = devices.find((d) => d.id === ctlSelected);
+  const calBox = $('ctl-calibrator');
+  if (!selected || selected.kind === 'virtual') {
+    calBox.innerHTML = '';
+    ctlCalSig = '';
+    ctlCalRefs = null;
+  } else {
+    const sig = calibratorSignature(selected, data);
+    if (sig !== ctlCalSig) {
+      if (!calBox.contains(document.activeElement)) {
+        buildCalibrator(selected, data);
+        ctlCalSig = sig;
+      } else if (ctlCalRefs) {
+        updateCalibrator(selected);
+      }
+    } else {
+      updateCalibrator(selected);
+    }
+  }
+  summary.textContent = `${devices.length} dispositivi` +
+    (selected ? ` · calibratore: ${selected.name}` : '') +
+    ` · ${devices.filter((d) => d.kind === 'virtual').length} virtuale`;
+}
+async function refreshControls() {
+  let data;
+  try {
+    data = await getJSON('/api/devices');
+  } catch (e) {
+    $('ctl-summary').textContent = 'launcher non raggiungibile';
+    return;
+  }
+  if (data.live) ctlLastData = data;
+  applyControlData(data);
+}
+function connectControlStream() {
+  if (ctlSource || typeof EventSource === 'undefined') return;
+  ctlSource = new EventSource('/api/events');
+  ctlSource.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      if (data.live) ctlLastData = data;
+      if ($('page-control').classList.contains('on')) applyControlData(data);
+    } catch (e) {
+      // ignore malformed frame; the next one replaces it
+    }
+  };
+}
+function openControl() {
+  connectControlStream();
+  if (ctlLastData) applyControlData(ctlLastData);
+  else refreshControls();
+}
+$('ctl-refresh').onclick = refreshControls;
+connectControlStream();
+// --- [OSM]: geografia reale OpenStreetMap (C220) --------------------------
+const OSM_PROPS = {
+  'osm-roads': 'roads',
+  'osm-railways': 'railways',
+  'osm-buildings': 'buildings',
+  'osm-trees': 'trees',
+  'osm-pylons': 'pylons',
+  'osm-details': 'details',
+  'osm-objects': 'objects',
+  'osm-detailed': 'detailed',
+  'night-warm-pct': 'night/warm-pct',
+  'night-sodium-pct': 'night/sodium-pct',
+  'night-led-pct': 'night/led-pct',
+  'night-warm-br': 'night/warm-br',
+  'night-sodium-br': 'night/sodium-br',
+  'night-led-br': 'night/led-br',
+};
+function syncNightLabels() {
+  for (const id of ['night-warm-pct', 'night-sodium-pct', 'night-led-pct',
+                    'night-warm-br', 'night-sodium-br', 'night-led-br']) {
+    const el = $(id), out = $(id + '-v');
+    if (el && out) out.textContent = el.value;
+  }
+}
+async function applyOsm(changedId) {
+  syncNightLabels();
+  const ids = changedId ? [changedId] : Object.keys(OSM_PROPS);
+  for (const id of ids) {
+    const key = OSM_PROPS[id];
+    const el = $(id);
+    if (!el || !key) continue;
+    const value = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value;
+    await post('/api/prop', {
+      aircraft: $('aircraft').value,
+      path: '/sim/rendering/osm/' + key,
+      value,
+    });
+  }
+  const status = $('osm-status');
+  if (status) {
+    status.textContent = 'applicato al renderer: ' +
+      Object.entries(OSM_PROPS).map(([id, key]) => {
+        const el = $(id);
+        return key + '=' + (el.type === 'checkbox' ? (el.checked ? 'on' : 'off') : el.value);
+      }).join(' · ');
+  }
+  remember();
+}
+// I cursori delle luci notturne agiscono in diretta: si invia solo la
+// proprietà cambiata (il renderer la legge nel shader, senza ricaricare l'OSM).
+let osmSliderTimer = 0;
+for (const id of Object.keys(OSM_PROPS)) {
+  const el = $(id);
+  if (!el) continue;
+  if (el.type === 'range') {
+    el.addEventListener('input', () => {
+      syncNightLabels();
+      clearTimeout(osmSliderTimer);
+      osmSliderTimer = setTimeout(() => applyOsm(id), 40);
+    });
+  } else {
+    el.addEventListener('change', () => applyOsm(id));
+  }
+}
+syncNightLabels();
+$('osm-apply')?.addEventListener('click', () => applyOsm());
+$('osm-all')?.addEventListener('click', () => {
+  for (const id of Object.keys(OSM_PROPS)) {
+    const el = $(id);
+    if (el && el.type === 'checkbox') el.checked = true;
+  }
+  applyOsm();
+});
+if (location.hash) {
+  const h = location.hash.slice(1);
+  if (['volo', 'menu', 'prop', 'meteo', 'view', 'airport', 'control', 'osm', 'debug'].includes(h)) showTab(h);
+}
+
+// --- Debug: luci attive (`/api/lights` → comando `lights` del viewer) ------
+function fmt3(v) {
+  return (typeof v === 'number' && isFinite(v)) ? v.toFixed(3) : '—';
+}
+function fmtRgb(c) {
+  if (!Array.isArray(c)) return '—';
+  return c.map((v) => (typeof v === 'number' ? v.toFixed(2) : '?')).join(' ');
+}
+async function refreshLights() {
+  let data;
+  try {
+    data = await getJSON('/api/lights');
+  } catch (e) {
+    $('lights-summary').textContent = 'launcher non raggiungibile';
+    return;
+  }
+  const summary = $('lights-summary');
+  const body = $('lights-body');
+  if (!body) return;
+  if (!data.live) {
+    summary.textContent = 'nessun renderer in esecuzione: avvia il renderer per vedere le luci attive';
+    body.innerHTML = '';
+    return;
+  }
+  if (data.error) {
+    summary.textContent = 'errore dal renderer: ' + data.error;
+    body.innerHTML = '';
+    return;
+  }
+  const lights = data.lights || [];
+  summary.textContent = `${data.count} luci attive su ${data.declared} dichiarate` +
+    (data.gain != null ? ` · guadagno luci ${data.gain}` : '');
+  const gainInput = $('lights-gain');
+  if (gainInput && data.gain != null && document.activeElement !== gainInput) {
+    gainInput.value = Number(data.gain).toFixed(2);
+  }
+  body.innerHTML = '';
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i];
+    const tr = document.createElement('tr');
+    const cell = (text) => {
+      const td = document.createElement('td');
+      td.textContent = text;
+      tr.appendChild(td);
+      return td;
+    };
+    cell(String(i + 1));
+    const nameTd = cell(l.name || '(senza nome)');
+    nameTd.className = 'dbg-mono';
+    cell(l.type || '—');
+    const intText = fmt3(l.intensity) +
+      (l.effective != null && Math.abs(l.effective - l.intensity) > 1e-4
+        ? ' (eff. ' + fmt3(l.effective) + ')' : '');
+    cell(intText);
+    const driverTd = cell(l.dim_factor || '—');
+    driverTd.className = 'dbg-mono';
+    for (const d of (l.drivers || [])) {
+      const span = document.createElement('span');
+      span.className = 'dbg-path dbg-dim';
+      span.textContent = d.path + ' = ' + (typeof d.value === 'number' ? d.value : '?');
+      driverTd.appendChild(span);
+    }
+    cell('d ' + fmtRgb(l.diffuse) + '\namb ' + fmtRgb(l.ambient) +
+      '\nspec ' + fmtRgb(l.specular));
+    cell(l.type === 'spot'
+      ? `cutoff ${l.spot_cutoff}° · exp ${l.spot_exponent} · range ${l.range_m > 0 ? l.range_m + ' m' : 'auto'}`
+      : `range ${l.range_m > 0 ? l.range_m + ' m' : 'auto'}`);
+    cell(fmtRgb(l.position));
+    body.appendChild(tr);
+  }
+}
+$('lights-gain-apply').onclick = async () => {
+  const value = Number($('lights-gain').value);
+  if (!isFinite(value) || value < 0) return;
+  await post('/api/prop', {
+    aircraft: $('aircraft').value,
+    path: '/sim/rendering/aircraft-light-gain',
+    value: String(value),
+  });
+  await refreshLights();
+};
+$('lights-refresh').onclick = refreshLights;
+$('exposure-apply').onclick = async () => {
+  const value = Number($('exposure-ev').value);
+  if (!isFinite(value)) return;
+  await post('/api/prop', {
+    aircraft: $('aircraft').value,
+    path: '/sim/rendering/exposure-ev',
+    value: String(value),
+  });
+  await post('/api/memory', memoryPayload());
+};
+setInterval(() => {
+  if ($('page-debug').classList.contains('on')) refreshLights();
+}, 1500);
+
+// --- Debug: riduzione emissione gauge sotto UV (C212) ----------------------
+const GAUGE_UV_PATH = '/sim/G91/gauges/phosphorescent-scale';
+var gaugeUvChoice = null;   // null = valore dell'aereo (init.nas: 1/15)
+var gaugeUvTimer = 0;
+function showGaugeUv(value) {
+  if (!Number.isFinite(value)) return;
+  const rounded = Math.round(value * 10000) / 10000;
+  $('gauge-uv').value = String(rounded);
+  $('gauge-uv-num').value = String(rounded);
+}
+function setGaugeUvChoice(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return;
+  gaugeUvChoice = value;
+  showGaugeUv(value);
+}
+async function applyGaugeUv(store) {
+  const value = Number($('gauge-uv-num').value);
+  if (!Number.isFinite(value) || value < 0) return;
+  gaugeUvChoice = value;
+  await post('/api/prop', {
+    aircraft: $('aircraft').value,
+    path: GAUGE_UV_PATH,
+    value: String(value),
+  });
+  if (store) await post('/api/memory', memoryPayload());
+}
+async function refreshGaugeUv() {
+  let data;
+  try {
+    data = await getJSON('/api/gauge-uv');
+  } catch (e) {
+    return;
+  }
+  const live = typeof data.live === 'number' ? data.live : null;
+  $('gauge-uv-live').textContent = live != null
+    ? `renderer: ${live.toFixed(4)}`
+    : 'nessun renderer attivo';
+  if (gaugeUvChoice == null) {
+    const shown = live != null ? live : (typeof data.stored === 'number' ? data.stored : null);
+    if (shown != null) showGaugeUv(shown);
+  }
+}
+$('gauge-uv').oninput = () => {
+  const v = Number($('gauge-uv').value);
+  if (!Number.isFinite(v)) return;
+  $('gauge-uv-num').value = String(v);
+  clearTimeout(gaugeUvTimer);
+  gaugeUvTimer = setTimeout(() => { applyGaugeUv(false); }, 120);
+};
+$('gauge-uv').onchange = async () => {
+  showGaugeUv(Number($('gauge-uv').value));
+  await applyGaugeUv(true);
+};
+$('gauge-uv-num').oninput = () => {
+  const v = Number($('gauge-uv-num').value);
+  if (!Number.isFinite(v)) return;
+  $('gauge-uv').value = String(v);
+  clearTimeout(gaugeUvTimer);
+  gaugeUvTimer = setTimeout(() => { applyGaugeUv(false); }, 120);
+};
+$('gauge-uv-num').onchange = async () => {
+  showGaugeUv(Number($('gauge-uv-num').value));
+  await applyGaugeUv(true);
+};
+
+setInterval(() => {
+  if ($('page-debug').classList.contains('on')) refreshLights();
+  if ($('page-debug').classList.contains('on')) refreshGaugeUv();
+}, 1500);
+
 setInterval(refresh, 1000);
 </script>
 </body>

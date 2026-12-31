@@ -331,8 +331,8 @@ pub fn describe_binding(binding: &Binding) -> String {
 #[derive(Clone, Debug)]
 pub struct Drag {
     pub knob: usize,
-    /// +1 increase, -1 decrease.
-    direction: i8,
+    /// +1 increase, -1 decrease (letto anche dal giro di rotellina).
+    pub direction: i8,
     has_dragged: bool,
     last_fire: (f64, f64),
     repeat_time: f64,
@@ -474,7 +474,7 @@ pub fn drag_moved(
         }
         drag.has_dragged = true;
     }
-    let vertical = knob.drag_vertical.unwrap_or(false);
+    let vertical = knob.drag_vertical.unwrap_or(delta_y.abs() > delta_x.abs());
     let delta = if vertical { delta_y } else { delta_x } * sensitivity / knob.drag_scale_px;
     if delta.abs() < 1.0 {
         return 0;
@@ -485,6 +485,31 @@ pub fn drag_moved(
     runner.after_event(read_back);
     // FG resets the anchor, so the remainder of the step is dropped.
     drag.last_fire = pos;
+    1
+}
+
+/// Un giro di rotellina su un knob: **uno** scatto, senza il libro mastro del
+/// trascinamento (C177). Prima il wheel costruiva un `Pressed::Drag` e lo
+/// metteva in attesa di movimento del mouse: senza movimento non scattava mai,
+/// quindi CTRL+rotellina su una manopola non faceva niente.
+pub fn wheel_step(
+    runner: &mut Runner,
+    knobs: &[KnobScope],
+    driven: &Driven,
+    index: usize,
+    direction: i8,
+    mods: Mods,
+) -> usize {
+    let Some(scope) = knobs.get(index) else {
+        return 0;
+    };
+    let knob = &scope.knob;
+    if !condition_holds(knob.condition.as_ref(), runner.props) {
+        return 0;
+    }
+    fire_knob(runner, knob, direction, mods);
+    let read_back = driven.in_range(scope.first, scope.end);
+    runner.after_event(read_back);
     1
 }
 
@@ -830,6 +855,7 @@ mod tests {
             casts_shadow: true,
             wrap: true,
             double_sided: true,
+            night_color: Vec::new(),
         });
         scene
     }

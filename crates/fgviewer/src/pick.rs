@@ -148,10 +148,29 @@ impl Picker {
                 continue;
             }
             // Cheap rejection first: the local AABB.
-            if !ray_hits_aabb(o, d, mesh.bounds().min, mesh.bounds().max) {
+            let aabb_hit = ray_hits_aabb(o, d, mesh.bounds().min, mesh.bounds().max);
+            if log::log_enabled!(log::Level::Trace) {
+                log::trace!(
+                    "pick «{}»: aabb {:?}..{:?} o={:?} d={:?} aabb_hit={aabb_hit}",
+                    mesh.name,
+                    mesh.bounds().min,
+                    mesh.bounds().max,
+                    o,
+                    d
+                );
+            }
+            if !aabb_hit {
                 continue;
             }
-            if let Some(t_hit) = ray_mesh(o, d, &mesh.positions, &mesh.indices) {
+            let mesh_hit = ray_mesh(o, d, &mesh.positions, &mesh.indices);
+            if log::log_enabled!(log::Level::Trace) {
+                log::trace!(
+                    "pick «{}»: mesh_hit={mesh_hit:?} tri={}",
+                    mesh.name,
+                    mesh.indices.len() / 3
+                );
+            }
+            if let Some(t_hit) = mesh_hit {
                 // `t` is a multiple of the ray parameter: same scale for every
                 // mesh (the local direction is not normalised), so it compares.
                 if best.map(|(bt, _)| t_hit < bt).unwrap_or(true) {
@@ -253,6 +272,7 @@ mod tests {
             casts_shadow: true,
             wrap: true,
             double_sided: true,
+            night_color: Vec::new(),
         });
         scene
     }
@@ -383,6 +403,68 @@ mod tests {
                 Vec3::new(0.0, 0.0, -1.0)
             ),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod ray_tests {
+    use super::*;
+
+    /// A flat quad in the z = 0 plane, 4 cm across: the shape of a cockpit plate
+    /// (and of the knob faces the report could not grab).
+    fn quad() -> (Vec<[f32; 3]>, Vec<u32>) {
+        (
+            vec![
+                [-0.02, -0.02, 0.0],
+                [0.02, -0.02, 0.0],
+                [0.02, 0.02, 0.0],
+                [-0.02, 0.02, 0.0],
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+    }
+
+    #[test]
+    fn a_ray_through_the_centre_hits_a_flat_plate() {
+        let (pos, idx) = quad();
+        assert!(ray_hits_aabb(
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(-0.02, -0.02, 0.0),
+            Vec3::new(0.02, 0.02, 0.0),
+        ));
+        let t = ray_mesh(
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, 0.0, -1.0),
+            &pos,
+            &idx,
+        );
+        assert!(t.is_some(), "centre ray misses the plate: {t:?}");
+    }
+
+    #[test]
+    fn an_axis_parallel_ray_still_hits_the_zero_thickness_aabb() {
+        // The slab test divides by d = 0: it must not reject a flat plate.
+        assert!(ray_hits_aabb(
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(-0.02, -0.02, 0.0),
+            Vec3::new(0.02, 0.02, 0.0),
+        ));
+    }
+
+    #[test]
+    fn a_ray_beside_the_plate_misses_it() {
+        let (pos, idx) = quad();
+        assert!(
+            ray_mesh(
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(0.0, 0.0, -1.0),
+                &pos,
+                &idx
+            )
+            .is_none()
         );
     }
 }

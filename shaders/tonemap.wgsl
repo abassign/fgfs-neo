@@ -4,6 +4,8 @@
 
 @group(0) @binding(0) var t_hdr: texture_2d<f32>;
 @group(0) @binding(1) var s_hdr: sampler;
+/// x = visual sensitivity in EV stops (log2 exposure, C208).
+@group(0) @binding(2) var<uniform> eye: vec4<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -34,7 +36,8 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let hdr = textureSample(t_hdr, s_hdr, in.uv).rgb;
-    // Exposure is a constant for now (no auto-exposure yet).
-    let exposed = hdr * 1.0;
+    // Logarithmic visual sensitivity: +1 EV doubles the radiance, -1 halves it.
+    // Stored in `/sim/rendering/exposure-ev` (launcher memory `options.exposure_ev`).
+    let exposed = hdr * exp2(eye.x);
     return vec4<f32>(aces(exposed), 1.0);
 }

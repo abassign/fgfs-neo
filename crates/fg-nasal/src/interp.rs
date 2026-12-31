@@ -17,6 +17,13 @@ use crate::builtins;
 use crate::num;
 use crate::value::{Env, Frame, Func, GhostId, Hash, Key, Str, Value};
 
+#[path = "host_bridge.rs"]
+mod host_bridge;
+
+/// Uno script che l'host chiede di eseguire **dentro** la chiamata
+/// (`io.include`, `io.load_nasal`): la semantica sta in [`host_bridge`].
+pub use host_bridge::PendingScript;
+
 /// Errore di esecuzione (sorgente + riga, come il messaggio di FG).
 #[derive(Debug, Clone)]
 pub struct Error {
@@ -131,8 +138,9 @@ pub trait Host {
         Vec::new()
     }
 
-    /// Script da eseguire subito (`io.include`): `(nome, sorgente)`.
-    fn take_scripts(&mut self) -> Vec<(String, String)> {
+    /// Script che FG esegue **dentro** la chiamata dell'host, prima che il
+    /// chiamante Nasal riprenda: `io.include` e `io.load_nasal`.
+    fn take_scripts(&mut self) -> Vec<PendingScript> {
         Vec::new()
     }
 
@@ -287,37 +295,6 @@ impl Interp {
     /// Errori delle callback raccolti dall'ultimo `pump` (da svuotare).
     pub fn take_callback_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.callback_errors)
-    }
-
-    /// Chiama una funzione dell'host (usata dai builtin sconosciuti).
-    pub fn call_app(&mut self, name: &str, me: &Value, args: &[Value]) -> Result<Value> {
-        let Some(host) = self.app.as_mut() else {
-            return self.err(format!("undefined symbol: {name}"));
-        };
-        let r = host.call(name, me, args);
-        // Le chiamate "immediate" dell'host (l'`initial` di `setlistener`)
-        // girano **qui**, prima di tornare al chiamante Nasal.
-        let immediate = host.take_immediate_calls();
-        for (f, me, args) in immediate {
-            self.call(&f, me, args)?;
-        }
-        // `io.include` chiede di eseguire un file *subito*, come in FG: gli
-        // script accodati dall'host girano prima di tornare al chiamante.
-        let scripts = match self.app.as_mut() {
-            Some(h) => h.take_scripts(),
-            None => Vec::new(),
-        };
-        let saved_src = self.src.clone();
-        for (name, src) in scripts {
-            if let Err(e) = self.run_source(&src, &name, Vec::new()) {
-                self.include_errors.push(e.render());
-            }
-        }
-        self.src = saved_src;
-        match r {
-            Ok(v) => Ok(v),
-            Err(msg) => self.err(msg),
-        }
     }
 
     /// Membro di un oggetto opaco.
@@ -807,7 +784,9 @@ impl Interp {
                 for a in args {
                     values.push(self.eval(a, env)?);
                 }
-                self.call(&f, Value::Nil, values)
+                // Lo scope del chiamante serve a `caller()` e a `io.include`,
+                // che esegue il file **in place** (vedi `call_app`).
+                self.call_in(&f, Value::Nil, values, None, env)
             }
             Expr::NamedCall(callee, pairs) => {
                 let f = self.eval(callee, env)?;
@@ -827,7 +806,7 @@ impl Interp {
                 for a in args {
                     values.push(self.eval(a, env)?);
                 }
-                self.call(&f, me, values)
+                self.call_in(&f, me, values, None, env)
             }
         }
     }
@@ -1240,7 +1219,7 @@ impl Interp {
         caller_env: &Env,
     ) -> Result<Value> {
         match f {
-            Value::Builtin(name) => builtins::call(self, name, &me, &args),
+            Value::Builtin(name) => builtins::call(self, name, &me, &args, caller_env),
             Value::Func(func) => {
                 if self.depth >= self.max_depth {
                     return self.err("function call recursion depth exceeded");

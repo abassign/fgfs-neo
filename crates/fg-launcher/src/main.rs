@@ -23,7 +23,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod aircraft;
+mod airport;
+mod api_misc;
+mod control;
+mod events;
+mod launcher_scenery;
+mod lights;
+mod port_pid;
+mod presets;
+mod stores;
+mod views;
+mod weather;
 
+use api_misc::{api_memory, api_prepare, expand_tilde};
+use launcher_scenery::terrain_root_of;
+use port_pid::launcher_answers;
+use presets::PRESETS;
+use stores::store_props;
+use weather::WeatherMemory;
 const INDEX: &str = include_str!("web/index.html");
 const MAX_LOG: usize = 200_000;
 
@@ -54,6 +71,12 @@ struct Args {
     /// usual paths are tried; the page can change it at runtime anyway.
     #[arg(long)]
     aircraft_root: Option<PathBuf>,
+
+    /// FlightGear scenery roots (repeatable): `~/fgfs-scenery/photoscenery`,
+    /// `~/.fgfs/TerraSync`, … Without it: `FG_SCENERY` or the auto-detected
+    /// folders of `fg_sim::paths::scenery_roots()`.
+    #[arg(long, value_name = "DIR", action = clap::ArgAction::Append)]
+    scenery: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -85,7 +108,6 @@ struct AircraftCatalog {
     /// and their splash images (`aircraft.rs`).
     catalog: aircraft::Catalog,
 }
-
 impl AircraftCatalog {
     /// Flat view — set name, folder, model XML — for the renderer and the
     /// property/menu/dialog code, which know nothing about families.
@@ -143,12 +165,15 @@ struct Memory {
     camera: Option<CameraMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<OptionsMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    weather: Option<WeatherMemory>,
+    /// Folder the viewer's F3 screenshots go to (set by F3/Shift+F3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screenshot_dir: Option<PathBuf>,
 }
-
 fn memory_version() -> u32 {
     1
 }
-
 impl Default for Memory {
     fn default() -> Self {
         Self {
@@ -159,10 +184,11 @@ impl Default for Memory {
             scene: None,
             camera: None,
             options: None,
+            weather: None,
+            screenshot_dir: None,
         }
     }
 }
-
 impl Memory {
     /// Overlay what `newer` carries, keeping the rest: the page may send one
     /// group (a change in the camera) without repeating the others.
@@ -197,6 +223,12 @@ impl Memory {
         }
         if let Some(options) = newer.options {
             self.options = Some(options);
+        }
+        if newer.weather.is_some() {
+            self.weather = newer.weather;
+        }
+        if newer.screenshot_dir.is_some() {
+            self.screenshot_dir = newer.screenshot_dir;
         }
         self.saved = iso8601_now();
     }
@@ -240,10 +272,66 @@ struct OptionsMemory {
     physics: bool,
     #[serde(default)]
     fg_host: String,
+    /// `/sim/time/gmt` of the last run (empty = system clock).
+    #[serde(default)]
+    time_gmt: String,
+    /// Visual sensitivity in EV stops (log2 exposure, `/sim/rendering/exposure-ev`, C208).
+    #[serde(default)]
+    exposure_ev: f64,
+    /// UV gauge phosphorescent reduction scale
+    /// (`sim/G91/gauges/phosphorescent-scale`, C212): `None` = the aircraft's
+    /// own value (1/15 under fgfs-neo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gauge_uv_scale: Option<f64>,
+    /// [OSM] tab (C220): OpenStreetMap layers from TerraSync (`Roads/`,
+    /// `Buildings/`), passed as `/sim/rendering/osm/*` properties.
+    #[serde(default = "default_true")]
+    osm_roads: bool,
+    #[serde(default = "default_true")]
+    osm_railways: bool,
+    #[serde(default = "default_true")]
+    osm_buildings: bool,
+    #[serde(default = "default_true")]
+    osm_trees: bool,
+    #[serde(default = "default_true")]
+    osm_pylons: bool,
+    #[serde(default = "default_true")]
+    osm_details: bool,
+    #[serde(default = "default_true")]
+    osm_objects: bool,
+    #[serde(default = "default_true")]
+    osm_detailed: bool,
+    #[serde(default = "default_warm_pct")]
+    night_warm_pct: i32,
+    #[serde(default = "default_sodium_pct")]
+    night_sodium_pct: i32,
+    #[serde(default = "default_led_pct")]
+    night_led_pct: i32,
+    #[serde(default = "default_br")]
+    night_warm_br: i32,
+    #[serde(default = "default_br")]
+    night_sodium_br: i32,
+    #[serde(default = "default_br")]
+    night_led_br: i32,
+    /// UFO free viewpoint (`--ufo`, C222): usable together with a selected
+    /// aircraft to fly around it.
+    #[serde(default)]
+    ufo: bool,
 }
-
 fn default_true() -> bool {
     true
+}
+fn default_warm_pct() -> i32 {
+    30
+}
+fn default_sodium_pct() -> i32 {
+    20
+}
+fn default_led_pct() -> i32 {
+    50
+}
+fn default_br() -> i32 {
+    100
 }
 
 fn read_memory(path: &Path) -> Option<Memory> {
@@ -262,8 +350,21 @@ fn write_memory(path: &Path, memory: &Memory) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creo {}", dir.display()))?;
     }
-    let text = serde_json::to_string_pretty(memory).context("serializzo la memoria")?;
-    std::fs::write(path, format!("{text}\n")).with_context(|| format!("scrivo {}", path.display()))
+    // The viewer writes `screenshot_dir` in the same file while the launcher
+    // runs: merge with what is on disk and keep that folder when the launcher
+    // does not own it (its in-memory copy may be older).
+    let disk = read_memory(path);
+    let disk_shot = disk.as_ref().and_then(|m| m.screenshot_dir.clone());
+    let mut merged = disk.unwrap_or_default();
+    merged.merge(memory.clone());
+    if let Some(dir) = disk_shot {
+        merged.screenshot_dir = Some(dir);
+    }
+    let text = serde_json::to_string_pretty(&merged).context("serializzo la memoria")?;
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, format!("{text}\n"))
+        .with_context(|| format!("scrivo {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("sostituisco {}", path.display()))
 }
 
 /// `2026-11-11T16:30:00Z`, UTC.
@@ -275,49 +376,17 @@ fn iso8601_now() -> String {
     aircraft::iso8601_from_secs(secs)
 }
 
-struct Preset {
-    id: &'static str,
-    name: &'static str,
-    lat: f64,
-    lon: f64,
-    alt: f64,
-    hdg: f64,
-}
-
-const PRESETS: &[Preset] = &[
-    Preset {
-        id: "lowi08",
-        name: "LOWI 08 (Innsbruck)",
-        lat: 47.258_827_8,
-        lon: 11.330_914,
-        alt: 584.5,
-        hdg: 80.0,
-    },
-    Preset {
-        id: "lowi26",
-        name: "LOWI 26 (Innsbruck)",
-        lat: 47.261_623_8,
-        lon: 11.357_02,
-        alt: 584.5,
-        hdg: 260.0,
-    },
-    Preset {
-        id: "lowi_apron",
-        name: "LOWI apron",
-        lat: 47.2575,
-        lon: 11.3445,
-        alt: 584.5,
-        hdg: 80.0,
-    },
-];
-
 struct Shared {
     root: PathBuf,
     renderer: PathBuf,
     fgviewer: PathBuf,
     decode: PathBuf,
     fgdata: PathBuf,
-    terrain_root: PathBuf,
+    /// Scenery roots handed to `fgviewer --scenery` (terrain + orthophotos).
+    scenery_roots: Vec<PathBuf>,
+    /// First root that actually contains `Terrain/` (or `Scenery/Terrain`, …).
+    /// `None`: the viewer falls back to one pre-decoded OBJ tile.
+    terrain_root: Option<PathBuf>,
     aircraft: Mutex<AircraftCatalog>,
     log: Arc<Mutex<String>>,
     job: Mutex<Option<Child>>,
@@ -338,6 +407,9 @@ struct Shared {
     /// The operator's state, persisted in `launcher-memory.json`.
     memory: Mutex<Memory>,
     memory_path: PathBuf,
+    /// The navigation database (FG's `Airports/apt.dat.gz`), loaded once and
+    /// shared by every Nasal runtime this process builds.
+    navdata: Mutex<Option<std::sync::Arc<fg_assets::navdata::Store>>>,
 }
 
 /// Istantanea dell'albero delle proprietà per la tab "Property".
@@ -367,6 +439,28 @@ impl Shared {
     /// taken once per request — never held across a lock of the catalog).
     fn aircraft(&self) -> Vec<Aircraft> {
         self.aircraft.lock().map(|c| c.flat()).unwrap_or_default()
+    }
+
+    /// The navigation database, started on first use (it loads in the
+    /// background; a dialog that asks for an airport before it is ready gets
+    /// FG's `nil`).
+    fn navdata(&self) -> std::sync::Arc<fg_assets::navdata::Store> {
+        let mut slot = self.navdata.lock().expect("navdata");
+        if let Some(store) = slot.as_ref() {
+            return store.clone();
+        }
+        let store = fg_assets::navdata::Store::start(&self.fgdata);
+        *slot = Some(store.clone());
+        let hint = match fg_assets::navdata::apt_dat_path(&self.fgdata) {
+            Some(path) => format!("carico in background da {}", path.display()),
+            None => format!(
+                "nessun apt.dat in {} (airportinfo risponderà nil)",
+                self.fgdata.display()
+            ),
+        };
+        drop(slot);
+        self.log_line(&format!("navdata: {hint}"));
+        store
     }
 
     /// Look an aircraft up by `<folder>/<set>` key, or by bare set name (the
@@ -449,6 +543,8 @@ impl Shared {
 
     fn tile(&self) -> PathBuf {
         self.terrain_root
+            .clone()
+            .unwrap_or_else(|| home().join(".fgfs/TerraSync"))
             .join("Terrain/e010n40/e011n47/LOWI.btg.gz")
     }
 
@@ -791,7 +887,7 @@ fn state_json(sh: &Shared) -> Value {
             catalog: aircraft::Catalog::default(),
         });
     // Flat list: what the renderer paths (and the old `<select>`) consume.
-    let aircraft: Vec<Value> = catalog
+    let mut aircraft: Vec<Value> = catalog
         .flat()
         .iter()
         .map(|a| {
@@ -803,8 +899,19 @@ fn state_json(sh: &Shared) -> Value {
             })
         })
         .collect();
+    // The built-in UFO pointer (C222): not a flight simulator aircraft and not
+    // on disk; listed first so it is selectable like any other entry.
+    aircraft.insert(
+        0,
+        json!({
+            "name": "UFO",
+            "key": "UFO",
+            "dir": "",
+            "xml": "",
+        }),
+    );
     // Rich list for the page: aircraft folder → sets → their own splash images.
-    let models: Vec<Value> = catalog
+    let mut models: Vec<Value> = catalog
         .catalog
         .aircraft
         .iter()
@@ -829,6 +936,27 @@ fn state_json(sh: &Shared) -> Value {
             })
         })
         .collect();
+    models.insert(
+        0,
+        json!({
+            "dir": "UFO",
+            "folder": "",
+            "title": "UFO · puntatore 3D (integrato)",
+            "thumb": null,
+            "variants": [{
+                "set": "UFO",
+                "key": "UFO",
+                "set_file": "(integrato)",
+                "model": null,
+                "title": "UFO — puntatore 3D libero (non scende sotto il terreno)",
+                "previews": [],
+                "thumb": null,
+                "primary": true,
+                "variant_of": null,
+                "excluded": false,
+            }],
+        }),
+    );
     let aircraft_candidates: Vec<String> = catalog
         .candidates
         .iter()
@@ -853,6 +981,12 @@ fn state_json(sh: &Shared) -> Value {
         "fgviewer": sh.fgviewer.display().to_string(),
         "decode": sh.decode.display().to_string(),
         "fgdata": sh.fgdata.display().to_string(),
+        "scenery_roots": sh.scenery_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "weather": sh.memory().weather,
+        "weather_default_visibility_km": 55.0,
+        "world": sh.terrain_root.is_some(),
+        "photoscenery": sh.scenery_roots.iter().any(|r| r.join("Orthophotos").is_dir()
+            || r.join("photoscenery/Orthophotos").is_dir()),
         "aircraft_root": catalog.root.display().to_string(),
         "aircraft_candidates": aircraft_candidates,
         "aircraft": aircraft,
@@ -897,8 +1031,27 @@ fn state_json(sh: &Shared) -> Value {
             .map(|i| json!({"pid": i.pid, "what": i.what}))
             .collect::<Vec<_>>(),
         "fg_running": sh.fg_running(),
+        // I file HUD dell'fgdata (`$FG_ROOT/Huds/*.xml`): `/sim/hud/path` è
+        // relativo a FG_ROOT, come in FG.
+        "hud_files": hud_files(&sh.fgdata),
         "last_out": last_out,
     })
+}
+
+/// The HUD files of `$FG_ROOT/Huds` (relative paths, as `/sim/hud/path` wants).
+fn hud_files(fgdata: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(fgdata.join("Huds"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("xml"))
+                .filter_map(|p| p.strip_prefix(fgdata).ok().map(|r| r.display().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
 }
 
 #[derive(Debug)]
@@ -926,11 +1079,48 @@ struct RunOpts {
     /// Fisica JSBSim in un processo a parte (`--jsbsim`), **on di default**:
     /// senza una sorgente di proprietà le animazioni sono ferme (C90, C130).
     physics: bool,
+    /// UFO free viewpoint (`--ufo`): works alongside the selected aircraft too.
+    ufo: bool,
     /// `true` = l'utente ha confermato di chiudere le istanze già attive (C123).
     restart: bool,
     /// `true` = il chiamante ha appena compilato: `/api/run` non richiede un
     /// altro build anche se i sorgenti sembrano più nuovi del binario (C137).
     built: bool,
+    /// Piano di volo da caricare all'avvio (`--flight-plan`, A18/R5b): FG's own
+    /// option, read by the route manager.
+    flight_plan: String,
+    /// Con `flight_plan`: attivare la rotta alla prima lega (il pulsante
+    /// *Activate* del dialogo FG).
+    activate_route: bool,
+    /// HUD di FG acceso (`--enable-hud`, `/sim/hud/visibility[1]`).
+    hud: bool,
+    /// `/sim/hud/path`: quale file di `$FG_ROOT/Huds` (vuoto = default di FG).
+    hud_path: String,
+    /// `/sim/time/gmt`: ora del volo in UTC (`2026-11-22T22:00:00`). Vuota = ora
+    /// reale del sistema. È la proprietà di FG: il viewer ne ricava il sole
+    /// (`fgviewer/src/ephemeris.rs`), quindi la notte si vede senza FG.
+    time_gmt: String,
+    /// Meteo (visibilità/foschia): locale o METAR reale, come FG.
+    weather: Option<WeatherMemory>,
+    /// Visual sensitivity in EV stops (`/sim/rendering/exposure-ev`, C208).
+    exposure_ev: f64,
+    /// UV gauge phosphorescent scale (`sim/G91/gauges/phosphorescent-scale`, C212).
+    gauge_uv_scale: Option<f64>,
+    /// [OSM] tab (C220): roads, railways, buildings, detailed meshes.
+    osm_roads: bool,
+    osm_railways: bool,
+    osm_buildings: bool,
+    osm_trees: bool,
+    osm_pylons: bool,
+    osm_details: bool,
+    osm_objects: bool,
+    osm_detailed: bool,
+    night_warm_pct: i32,
+    night_sodium_pct: i32,
+    night_led_pct: i32,
+    night_warm_br: i32,
+    night_sodium_br: i32,
+    night_led_br: i32,
 }
 
 impl RunOpts {
@@ -984,8 +1174,51 @@ impl RunOpts {
             // without an FDM has every animated control frozen, which reads as a
             // bug rather than as an option (C130).
             physics: v.get("physics").and_then(Value::as_bool).unwrap_or(true),
+            ufo: boolean("ufo"),
             restart: boolean("restart"),
             built: boolean("built"),
+            flight_plan: text("flight_plan"),
+            activate_route: boolean("activate_route"),
+            hud: boolean("hud"),
+            hud_path: text("hud_path"),
+            time_gmt: text("time_gmt"),
+            weather: v
+                .get("weather")
+                .and_then(|w| serde_json::from_value::<WeatherMemory>(w.clone()).ok()),
+            exposure_ev: num("exposure_ev", 0.0).clamp(-8.0, 8.0),
+            gauge_uv_scale: v
+                .get("gauge_uv_scale")
+                .and_then(Value::as_f64)
+                .map(|x| x.clamp(0.0, 1.0)),
+            osm_roads: v.get("osm_roads").and_then(Value::as_bool).unwrap_or(true),
+            osm_railways: v
+                .get("osm_railways")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            osm_buildings: v
+                .get("osm_buildings")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            osm_trees: v.get("osm_trees").and_then(Value::as_bool).unwrap_or(true),
+            osm_pylons: v.get("osm_pylons").and_then(Value::as_bool).unwrap_or(true),
+            osm_details: v
+                .get("osm_details")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            osm_objects: v
+                .get("osm_objects")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            osm_detailed: v
+                .get("osm_detailed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            night_warm_pct: num("night_warm_pct", 30.0) as i32,
+            night_sodium_pct: num("night_sodium_pct", 20.0) as i32,
+            night_led_pct: num("night_led_pct", 50.0) as i32,
+            night_warm_br: num("night_warm_br", 100.0) as i32,
+            night_sodium_br: num("night_sodium_br", 100.0) as i32,
+            night_led_br: num("night_led_br", 100.0) as i32,
         })
     }
 }
@@ -1023,7 +1256,7 @@ fn viewer_api(line: &str) -> Option<String> {
 }
 
 /// Same, for answers made of several lines (terminated by a single `.`).
-fn viewer_api_lines(line: &str) -> Option<Vec<String>> {
+pub(crate) fn viewer_api_lines(line: &str) -> Option<Vec<String>> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
     use std::time::Duration;
@@ -1050,6 +1283,135 @@ fn viewer_api_lines(line: &str) -> Option<Vec<String>> {
 
 /// Current values of some properties, from the **live** viewer (C118).
 ///
+/// The route, as the **live** viewer publishes it (`/autopilot/route-manager/*`).
+///
+/// `GET /api/route` → `{live, active, num, current, total_nm, remaining_nm, ete_s,
+/// legs: [{id, along_nm, altitude_ft}]}`. Without a viewer the answer says
+/// `live: false` instead of inventing a route: the launcher keeps no copy of a
+/// flight plan (it belongs to the viewer, which owns the tree and the nav data).
+fn api_route(_sh: &Arc<Shared>) -> Result<Value> {
+    let head = [
+        "/autopilot/route-manager/route/num",
+        "/autopilot/route-manager/active",
+        "/autopilot/route-manager/current-wp",
+        "/autopilot/route-manager/total-distance",
+        "/autopilot/route-manager/distance-remaining-nm",
+        "/autopilot/route-manager/ete",
+    ];
+    let mut line = String::from("getm");
+    for path in head {
+        line.push(' ');
+        line.push_str(path);
+    }
+    let Some(lines) = viewer_api_lines(&line) else {
+        return Ok(json!({"live": false}));
+    };
+    let mut values: std::collections::BTreeMap<String, String> = Default::default();
+    for l in lines {
+        if let Some((path, value)) = l.split_once('=') {
+            values.insert(path.to_string(), value.trim().to_string());
+        }
+    }
+    let num: usize = values
+        .get(head[0])
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0) as usize;
+    let num_of = |path: &str| -> f64 {
+        values
+            .get(path)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    // The legs, in one round trip (the mirror is written by the viewer).
+    let mut legs: Vec<Value> = Vec::new();
+    if num > 0 && num <= 500 {
+        let mut leg_line = String::from("getm");
+        for i in 0..num {
+            for field in ["id", "distance-along-route-nm", "altitude-ft"] {
+                leg_line.push_str(&format!(" /autopilot/route-manager/route/wp[{i}]/{field}"));
+            }
+        }
+        if let Some(lines) = viewer_api_lines(&leg_line) {
+            let mut props: std::collections::BTreeMap<String, String> = Default::default();
+            for l in lines {
+                if let Some((path, value)) = l.split_once('=') {
+                    props.insert(path.to_string(), value.trim().to_string());
+                }
+            }
+            for i in 0..num {
+                let get = |field: &str| {
+                    props
+                        .get(&format!("/autopilot/route-manager/route/wp[{i}]/{field}"))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let altitude: f64 = get("altitude-ft").parse().unwrap_or(-9999.9);
+                legs.push(json!({
+                    "id": get("id"),
+                    "along_nm": get("distance-along-route-nm").parse::<f64>().unwrap_or(0.0),
+                    // FG's `-9999.9` sentinel for "no restriction"
+                    "altitude_ft": if altitude < -1000.0 { Value::Null } else { json!(altitude) },
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "live": true,
+        // The control socket prints a bool as its number (`prop_text`).
+        "active": values
+            .get(head[1])
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false),
+        "num": num,
+        "current": num_of(head[2]),
+        "total_nm": num_of(head[3]),
+        "remaining_nm": num_of(head[4]),
+        "ete_s": num_of(head[5]),
+        "legs": legs,
+    }))
+}
+
+/// Edit the route: `POST /api/route {"route": "LOWI/08 KTI@FL150 ABESO"}` appends
+/// waypoints in FG's own token language; `{"action": "activate"}`, `"clear"`,
+/// `"next"`, `"delete"` + `index` are the route-manager commands of FG's dialog.
+///
+/// The tokens travel to the viewer as **one** hex-encoded batch (`route <hex>` on
+/// its control socket): the viewer expands them one at a time, because a property
+/// keeps only the last value and its route manager reacts to a change.
+fn api_route_post(_sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
+    let request: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let text = if let Some(route) = request.get("route").and_then(|v| v.as_str()) {
+        route.to_string()
+    } else {
+        let index = request.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+        match request.get("action").and_then(|v| v.as_str()).unwrap_or("") {
+            "activate" => "@ACTIVATE".to_string(),
+            "clear" => "@CLEAR".to_string(),
+            "next" => "@NEXT".to_string(),
+            "previous" => "@PREVIOUS".to_string(),
+            "delete" => format!("@DELETE{index}"),
+            other => bail!("azione rotta sconosciuta: {other:?}"),
+        }
+    };
+    let hex = hex_encode(&text);
+    let Some(answer) = viewer_api(&format!("route {hex}")) else {
+        bail!("il viewer non è in esecuzione (nessuna rotta da modificare)");
+    };
+    if let Some(rest) = answer.strip_prefix("error:") {
+        bail!("{rest}");
+    }
+    Ok(json!({"ok": true, "answer": answer}))
+}
+
+/// Hex, because the viewer's control socket splits on whitespace.
+fn hex_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for byte in text.as_bytes() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 /// `GET /api/live?aircraft=G91-R1B&paths=/fdm/…&paths=/sim/…`
 fn api_live(sh: &Arc<Shared>, query: &str) -> Result<Value> {
     let aircraft = query_param(query, "aircraft").unwrap_or_default();
@@ -1129,7 +1491,61 @@ fn urldecode(text: &str) -> String {
 
 fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
     let value: Value = serde_json::from_slice(body).context("JSON della richiesta")?;
-    let o = RunOpts::from_json(&value)?;
+    let mut o = RunOpts::from_json(&value)?;
+    // Una pagina vecchia (aperta prima di un aggiornamento del launcher) non
+    // conosce i campi nuovi: quello che manca nella richiesta si prende dalla
+    // memoria, che è l'ultima cosa che l'utente ha impostato. Senza questo,
+    // aggiungere un'opzione richiedeva un ricaricamento della pagina e, se non
+    // lo si faceva, l'opzione semplicemente non arrivava al renderer.
+    if o.time_gmt.trim().is_empty() {
+        o.time_gmt = sh.memory().options.map(|m| m.time_gmt).unwrap_or_default();
+    }
+    if o.weather.is_none() {
+        o.weather = sh.memory().weather;
+    }
+    if value.get("exposure_ev").and_then(Value::as_f64).is_none() {
+        o.exposure_ev = sh.memory().options.map(|m| m.exposure_ev).unwrap_or(0.0);
+    }
+    if value
+        .get("gauge_uv_scale")
+        .and_then(Value::as_f64)
+        .is_none()
+    {
+        o.gauge_uv_scale = sh.memory().options.and_then(|m| m.gauge_uv_scale);
+    }
+    if value.get("ufo").and_then(Value::as_bool).is_none() {
+        o.ufo = sh.memory().options.map(|m| m.ufo).unwrap_or(false);
+    }
+    if let Some(mem) = sh.memory().options {
+        if value.get("osm_roads").and_then(Value::as_bool).is_none() {
+            o.osm_roads = mem.osm_roads;
+        }
+        if value.get("osm_railways").and_then(Value::as_bool).is_none() {
+            o.osm_railways = mem.osm_railways;
+        }
+        if value
+            .get("osm_buildings")
+            .and_then(Value::as_bool)
+            .is_none()
+        {
+            o.osm_buildings = mem.osm_buildings;
+        }
+        if value.get("osm_trees").and_then(Value::as_bool).is_none() {
+            o.osm_trees = mem.osm_trees;
+        }
+        if value.get("osm_pylons").and_then(Value::as_bool).is_none() {
+            o.osm_pylons = mem.osm_pylons;
+        }
+        if value.get("osm_details").and_then(Value::as_bool).is_none() {
+            o.osm_details = mem.osm_details;
+        }
+        if value.get("osm_objects").and_then(Value::as_bool).is_none() {
+            o.osm_objects = mem.osm_objects;
+        }
+        if value.get("osm_detailed").and_then(Value::as_bool).is_none() {
+            o.osm_detailed = mem.osm_detailed;
+        }
+    }
     // Code newer than the binary, or no binary at all: the page builds first,
     // then calls again with `built: true` (one click for the user, C137).
     if !o.built
@@ -1164,13 +1580,32 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
             "richiesta di riavvio: {stopped} istanze fermate, avvio della nuova"
         ));
     }
-    let aircraft = sh.aircraft_named(&o.aircraft).with_context(|| {
-        format!(
-            "aereo sconosciuto: {} (cartella: {})",
-            o.aircraft,
-            sh.aircraft_root().display()
-        )
-    })?;
+    // C222: the built-in UFO pointer is not an aircraft on disk; the `ufo`
+    // checkbox also adds the same free viewpoint around any selected aircraft.
+    let builtin_ufo = o.aircraft == "UFO";
+    let ufo = o.ufo || builtin_ufo;
+    let aircraft = if builtin_ufo {
+        Aircraft {
+            name: "UFO".to_string(),
+            key: "UFO".to_string(),
+            dir: PathBuf::new(),
+            xml: PathBuf::new(),
+            set_file: PathBuf::new(),
+        }
+    } else {
+        sh.aircraft_named(&o.aircraft).with_context(|| {
+            format!(
+                "aereo sconosciuto: {} (cartella: {})",
+                o.aircraft,
+                sh.aircraft_root().display()
+            )
+        })?
+    };
+    // Weather: resolve (fetching a METAR when needed) before remembering the
+    // state, so the fetched text/values survive the session too.
+    let mut wx = o.weather.clone().unwrap_or_default();
+    let weather_props = wx.resolve(&mut |line| sh.log_line(line));
+    o.weather = Some(wx);
     // What is about to fly is the operator's state from now on, even when the
     // request did not come from the page.
     sh.remember(Memory {
@@ -1200,27 +1635,62 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
             live: o.live,
             physics: o.physics,
             fg_host: o.fg_host.clone(),
+            time_gmt: o.time_gmt.clone(),
+            exposure_ev: o.exposure_ev,
+            gauge_uv_scale: o.gauge_uv_scale,
+            osm_roads: o.osm_roads,
+            osm_railways: o.osm_railways,
+            osm_buildings: o.osm_buildings,
+            osm_trees: o.osm_trees,
+            osm_pylons: o.osm_pylons,
+            osm_details: o.osm_details,
+            osm_objects: o.osm_objects,
+            osm_detailed: o.osm_detailed,
+            night_warm_pct: o.night_warm_pct,
+            night_sodium_pct: o.night_sodium_pct,
+            night_led_pct: o.night_led_pct,
+            night_warm_br: o.night_warm_br,
+            night_sodium_br: o.night_sodium_br,
+            night_led_br: o.night_led_br,
+            ufo: o.ufo,
         }),
+        weather: o.weather.clone(),
         ..Memory::default()
     });
     let tile = PathBuf::from(&o.tile);
-    if !tile.is_file() {
-        bail!("tile non trovato: {}", tile.display());
-    }
-    let obj = Shared::obj();
-    sh.prepare(&tile, &obj)?;
-
     let out = PathBuf::from("/tmp/fg-launcher.png");
-    let mut args: Vec<String> = vec![
-        "--obj".into(),
-        obj.display().to_string(),
-        "--aircraft".into(),
-        aircraft.xml.display().to_string(),
-        "--aircraft-root".into(),
-        aircraft.dir.display().to_string(),
-        "--fgdata".into(),
-        sh.fgdata.display().to_string(),
-    ];
+    let mut args: Vec<String> = Vec::new();
+    // FG's own scenery (TerraSync) around the aircraft: the viewer loads the
+    // STG/BTG tiles natively and follows the flight (C178). Only when the
+    // scenery tree is absent does it fall back to one pre-decoded OBJ tile.
+    if sh.terrain_root.is_some() {
+        for root in &sh.scenery_roots {
+            args.extend(["--scenery".into(), root.display().to_string()]);
+        }
+    } else {
+        if !tile.is_file() {
+            bail!("tile non trovato: {}", tile.display());
+        }
+        let obj = Shared::obj();
+        sh.prepare(&tile, &obj)?;
+        args.extend(["--obj".into(), obj.display().to_string()]);
+    }
+    if builtin_ufo {
+        args.push("--ufo".into());
+        args.extend(["--fgdata".into(), sh.fgdata.display().to_string()]);
+    } else {
+        args.extend([
+            "--aircraft".into(),
+            aircraft.xml.display().to_string(),
+            "--aircraft-root".into(),
+            aircraft.dir.display().to_string(),
+            "--fgdata".into(),
+            sh.fgdata.display().to_string(),
+        ]);
+        if ufo {
+            args.push("--ufo".into());
+        }
+    }
     // Override scelti nella tab "Property": valgono per questo render.
     let overrides: Vec<(String, String)> = sh
         .props
@@ -1242,6 +1712,10 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
     if !overrides.is_empty() {
         sh.log_line(&format!("override proprietà: {}", overrides.len()));
     }
+    if let Some(csv) = views::enabled_csv(&o.aircraft) {
+        args.push("--views-enabled".into());
+        args.push(csv);
+    }
     // Nessuno skip: con le animazioni valutate e le viste, anche cabina,
     // stive e carrello fanno parte dell'aereo (prima si saltavano per non
     // disegnare parti nella posa sbagliata). `o.full` resta accettato per
@@ -1254,6 +1728,10 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
         args.push(format!(
             "/fdm/jsbsim/systems/store/stations/{property}/type={value}"
         ));
+    }
+    for (path, value) in &weather_props {
+        args.push("--prop".into());
+        args.push(format!("{path}={value}"));
     }
     args.extend([
         "--at".into(),
@@ -1282,15 +1760,85 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
     }
     // Control socket: menus and PUI panels of the launcher write the live tree.
     args.extend(["--api-port".into(), VIEWER_API_PORT.to_string()]);
+    // Il piano di volo (`<flightplan>` XML v2): FG's `--flight-plan`, letto dal
+    // route manager del viewer e pubblicato in `/autopilot/route-manager/*`.
+    if !o.flight_plan.trim().is_empty() {
+        args.extend(["--flight-plan".into(), o.flight_plan.trim().to_string()]);
+        if o.activate_route {
+            args.push("--activate-route".into());
+        }
+    }
     // vista dell'aereo (`G91-views.xml`), come CTRL-V di FG (C80)
     if let Some(view) = o.view {
         args.extend(["--view".into(), view.to_string()]);
+    }
+    // HUD di FG (`$FG_ROOT/Huds/*.xml`): `--enable-hud` alza
+    // `/sim/hud/visibility[1]`, e `/sim/hud/path` sceglie il file.
+    if !o.time_gmt.trim().is_empty() {
+        args.extend([
+            "--prop".into(),
+            format!("/sim/time/gmt={}", o.time_gmt.trim()),
+        ]);
+    }
+    args.extend([
+        "--prop".into(),
+        format!("/sim/rendering/exposure-ev={}", o.exposure_ev),
+    ]);
+    // C212: gauge phosphorescent reduction under UV (aircraft property).
+    if let Some(scale) = o.gauge_uv_scale {
+        args.extend([
+            "--prop".into(),
+            format!("/sim/G91/gauges/phosphorescent-scale={scale}"),
+        ]);
+    }
+    // C220: [OSM] tab — OpenStreetMap layers (roads/railways/buildings).
+    for (key, on) in [
+        ("roads", o.osm_roads),
+        ("railways", o.osm_railways),
+        ("buildings", o.osm_buildings),
+        ("trees", o.osm_trees),
+        ("pylons", o.osm_pylons),
+        ("details", o.osm_details),
+        ("objects", o.osm_objects),
+        ("detailed", o.osm_detailed),
+    ] {
+        args.extend([
+            "--prop".into(),
+            format!("/sim/rendering/osm/{key}={}", u8::from(on)),
+        ]);
+    }
+    // C230: night street-light sliders -> /sim/rendering/osm/night/*.
+    for (key, value) in [
+        ("warm-pct", o.night_warm_pct),
+        ("sodium-pct", o.night_sodium_pct),
+        ("led-pct", o.night_led_pct),
+        ("warm-br", o.night_warm_br),
+        ("sodium-br", o.night_sodium_br),
+        ("led-br", o.night_led_br),
+    ] {
+        args.extend([
+            "--prop".into(),
+            format!("/sim/rendering/osm/night/{key}={value}"),
+        ]);
+    }
+    // C236: [Airport] tab settings (airport-lights.json) -> live properties.
+    for (path, value) in airport::load().props() {
+        args.extend(["--prop".into(), format!("{path}={value}")]);
+    }
+    if o.hud {
+        args.push("--enable-hud".into());
+        if !o.hud_path.trim().is_empty() {
+            args.extend([
+                "--prop".into(),
+                format!("/sim/hud/path={}", o.hud_path.trim()),
+            ]);
+        }
     }
     // JSBSim, on by default: without an FDM every animated control is frozen (C90).
     // The FDM file is the one the aircraft itself names (`<sim><aero>`, FG's rule),
     // so the variants of a model each get their own; an aircraft that has none is
     // rendered anyway, with a line in the log instead of a silent freeze (C130).
-    if o.physics {
+    if o.physics && !builtin_ufo {
         match fg_sim::jsbsim::model_xml_for(&aircraft.xml, &aircraft.dir) {
             Some(fdm) => args.extend([
                 "--jsbsim".into(),
@@ -1306,7 +1854,7 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
             }
         }
     }
-    if o.live {
+    if o.live && !builtin_ufo {
         let host = if o.fg_host.is_empty() {
             "127.0.0.1:8080".to_string()
         } else {
@@ -1328,25 +1876,6 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
         *slot = (!o.window).then_some(out);
     }
     Ok(json!({"ok": true, "window": o.window}))
-}
-
-/// Station type per store, as assigned by the G91 configurator
-/// (`Aircraft/.../Systems/G91-store.xml`). The external Mk81 rack uses its own
-/// station pair; the other stores hang on the internal stations.
-fn store_props(code: &str) -> Vec<(&'static str, &'static str)> {
-    match code {
-        "450" => vec![("dx/internal", "10"), ("sx/internal", "10")],
-        "pan" => vec![("dx/internal", "11"), ("sx/internal", "11")],
-        "900" => vec![("dx/internal", "12"), ("sx/internal", "12")],
-        "mk81" => vec![
-            ("dx/external", "20"),
-            ("sx/external", "20"),
-            ("dx/internal", "20"),
-            ("sx/internal", "20"),
-        ],
-        "mk82" => vec![("dx/internal", "21"), ("sx/internal", "21")],
-        _ => Vec::new(),
-    }
 }
 
 fn api_ab(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
@@ -1491,6 +2020,33 @@ fn api_fg(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
 /// Carica l'albero delle proprietà dell'aereo: default del `-set.xml` + script
 /// Nasal (la stessa "regia" che usa `fgviewer` senza FG).
 fn load_props(sh: &Shared, aircraft: &str) -> Result<PropsCache> {
+    // The built-in UFO pointer has no aircraft files (C222): expose the few
+    // properties its controls read, so the Property tab can override them.
+    if aircraft == "UFO" {
+        let mut entries = std::collections::BTreeMap::new();
+        for (path, value) in [
+            ("/engines/engine/speed-max-mps", "2000"),
+            ("/controls/damping/throttle", "0.1"),
+            ("/controls/damping/aileron", "0.65"),
+            ("/controls/damping/elevator", "0.65"),
+            ("/controls/damping/rudder", "0.05"),
+            ("/controls/flight/aileron", "0"),
+            ("/controls/flight/elevator", "0"),
+            ("/controls/flight/rudder", "0"),
+            ("/controls/engines/engine/throttle", "0"),
+        ] {
+            entries.insert(path.to_string(), ("FLOAT".to_string(), value.to_string()));
+        }
+        return Ok(PropsCache {
+            aircraft: aircraft.to_string(),
+            entries,
+            overrides: Default::default(),
+            original: Default::default(),
+            ms: 0.0,
+            scripts: 0,
+            errors: 0,
+        });
+    }
     let ac = sh
         .aircraft_named(aircraft)
         .with_context(|| format!("aereo sconosciuto: {aircraft}"))?;
@@ -1502,6 +2058,7 @@ fn load_props(sh: &Shared, aircraft: &str) -> Result<PropsCache> {
         let search = vec![ac.dir.clone()];
         if let Some(mut rt) = fg_assets::nasal_host::NasalRuntime::with_set_file(&set_file, search)
         {
+            rt.attach_navdata(sh.navdata());
             let (ran, errs) = rt.run_aircraft_scripts(&set_file);
             scripts = ran;
             errors = errs;
@@ -2118,6 +2675,7 @@ fn api_menu_invoke(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
         let set_file = fg_assets::nasal_host::find_set_file(&ac.dir)?;
         let search = vec![ac.dir.clone()];
         let mut rt = fg_assets::nasal_host::NasalRuntime::with_set_file(&set_file, search)?;
+        rt.attach_navdata(sh.navdata());
         rt.run_aircraft_scripts(&set_file);
         Some(rt)
     });
@@ -2150,7 +2708,6 @@ fn api_menu_invoke(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
             path.clone(),
             (value.type_name().to_string(), value.as_string().to_string()),
         );
-        cache.overrides.insert(path, value.as_string().to_string());
     }
     // La regia dell'aereo passa dai suoi timer (il G91 apre i dialoghi 0,5 s
     // dopo la voce di menù): qui si fa avanzare il tempo virtuale come farebbe
@@ -2214,35 +2771,6 @@ fn resolve_aircraft_file(dir: &std::path::Path, fg_path: &str) -> Option<std::pa
 
 /// Un dialogo dell'aereo (o di sistema) in JSON, con i valori correnti delle
 /// proprietà `<live>`.
-/// Le viste dell'aereo (`/sim/view[n]` dal suo `-views.xml`, C80): alimentano
-/// il selettore di vista nella pagina.
-fn api_views(sh: &Arc<Shared>, query: &str) -> Result<Value> {
-    let aircraft = query_param(query, "aircraft").unwrap_or_default();
-    let mut guard = sh.props.lock().map_err(|_| anyhow::anyhow!("lock"))?;
-    if guard
-        .as_ref()
-        .map(|c| c.aircraft != aircraft)
-        .unwrap_or(true)
-    {
-        *guard = Some(load_props(sh, &aircraft)?);
-    }
-    let cache = guard.as_mut().expect("cache");
-    let tree = aircraft_tree(cache);
-    let views = fg_assets::views::parse(&tree);
-    Ok(json!({
-        "aircraft": aircraft,
-        "views": views.iter().map(|v| json!({
-            "number": v.number,
-            "name": v.name,
-            "internal": v.internal,
-            "from_model": v.from_model,
-            "fov_deg": v.fov_deg,
-            "offset": v.offset,
-        })).collect::<Vec<_>>(),
-        "note": "da /sim/view[n] dell'aereo (come CTRL-V di FG)",
-    }))
-}
-
 fn api_dialog(sh: &Arc<Shared>, query: &str) -> Result<Value> {
     let aircraft = query_param(query, "aircraft").unwrap_or_default();
     let path = query_param(query, "path").context("path mancante")?;
@@ -2372,6 +2900,7 @@ fn api_dialog_action(
     let mut runtime = set_file.as_ref().and_then(|set_file| {
         let mut rt =
             fg_assets::nasal_host::NasalRuntime::with_set_file(set_file, vec![ac.dir.clone()])?;
+        rt.attach_navdata(sh.navdata());
         rt.run_aircraft_scripts(set_file);
         Some(rt)
     });
@@ -2397,7 +2926,9 @@ fn api_dialog_action(
             p.clone(),
             (value.type_name().to_string(), value.as_string().to_string()),
         );
-        cache.overrides.insert(p, value.as_string().to_string());
+        if cache.overrides.contains_key(&p) {
+            cache.overrides.insert(p, value.as_string().to_string());
+        }
     }
     if let Some(rt) = runtime.as_mut() {
         // 1,5 s di tempo virtuale: la regia dell'aereo apre i pannelli con un
@@ -2563,24 +3094,6 @@ fn api_build(sh: &Arc<Shared>) -> Result<Value> {
     Ok(json!({"ok": true}))
 }
 
-fn api_prepare(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
-    let value: Value = if body.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_slice(body).context("JSON della richiesta")?
-    };
-    let tile = value
-        .get("tile")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| sh.tile());
-    if !tile.is_file() {
-        bail!("tile non trovato: {}", tile.display());
-    }
-    sh.prepare(&tile, &Shared::obj())?;
-    Ok(json!({"ok": true}))
-}
-
 /// `POST /api/aircraft` — scan a folder (`{"root": "/path"}`) or rescan the
 /// current one (`{}`) and answer with the new state.
 ///
@@ -2605,25 +3118,6 @@ fn api_aircraft(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
         save_aircraft_root(&root);
     }
     Ok(state_json(sh))
-}
-
-/// `POST /api/memory` — the page's selections, merged into
-/// `launcher-memory.json` (a group that is not sent stays as it was).
-fn api_memory(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
-    if body.is_empty() {
-        bail!("memoria vuota");
-    }
-    let newer: Memory = serde_json::from_slice(body).context("JSON della memoria")?;
-    sh.remember(newer);
-    Ok(json!({ "ok": true, "memory": sh.memory() }))
-}
-
-/// `~/dir` → `$HOME/dir`: the user types a path, not a shell command.
-fn expand_tilde(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => home().join(rest),
-        None => PathBuf::from(path),
-    }
 }
 
 fn api_stop(sh: &Arc<Shared>, query: &str) -> Value {
@@ -2684,6 +3178,10 @@ struct Req {
 fn handle(mut stream: TcpStream, sh: Arc<Shared>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let response = match read_request(&mut stream) {
+        Ok(Some(req)) if req.method == "GET" && req.path == "/api/events" => {
+            events::stream(stream, &sh);
+            return;
+        }
         Ok(Some(req)) => route(&sh, &req),
         Ok(None) => (400, "text/plain", b"richiesta vuota".to_vec()),
         Err(e) => (400, "text/plain", format!("{e:#}").into_bytes()),
@@ -2758,6 +3256,7 @@ fn route(sh: &Arc<Shared>, req: &Req) -> (u16, &'static str, Vec<u8>) {
         ("GET", "/") | ("GET", "/index.html") => {
             (200, "text/html; charset=utf-8", INDEX.as_bytes().to_vec())
         }
+        ("GET", "/favicon.ico") => (204, "image/x-icon", Vec::new()),
         ("GET", "/api/state") => json(state_json(sh)),
         ("GET", "/api/log") => (
             200,
@@ -2769,6 +3268,22 @@ fn route(sh: &Arc<Shared>, req: &Req) -> (u16, &'static str, Vec<u8>) {
                 .into_bytes(),
         ),
         ("GET", "/api/image") => image(sh, &req.query),
+        ("GET", "/api/lights") => json(lights::api_lights()),
+        ("GET", "/api/airport") => json(airport::api_get()),
+        ("POST", "/api/airport") => match airport::api_set(&req.body) {
+            Ok(v) => json(v),
+            Err(e) => json(json!({"error": format!("{e:#}")})),
+        },
+        ("POST", "/api/airport/model") => match airport::api_model_upload(&req.body) {
+            Ok(v) => json(v),
+            Err(e) => json(json!({"error": format!("{e:#}")})),
+        },
+        ("GET", "/api/gauge-uv") => json(api_misc::api_gauge_uv(sh)),
+        ("GET", "/api/devices") => json(control::api_devices()),
+        ("POST", "/api/control") => match control::api_control(&req.body) {
+            Ok(v) => json(v),
+            Err(e) => error(format!("{e:#}")),
+        },
         ("POST", "/api/run") => match api_run(sh, &req.body) {
             Ok(v) => json(v),
             Err(e) => error(format!("{e:#}")),
@@ -2789,6 +3304,10 @@ fn route(sh: &Arc<Shared>, req: &Req) -> (u16, &'static str, Vec<u8>) {
             Ok(v) => json(v),
             Err(e) => error(format!("{e:#}")),
         },
+        ("POST", "/api/metar") => match weather::api_metar(&req.body) {
+            Ok(v) => json(v),
+            Err(e) => json(json!({"error": format!("{e:#}")})),
+        },
         ("POST", "/api/memory") => match api_memory(sh, &req.body) {
             Ok(v) => json(v),
             Err(e) => error(format!("{e:#}")),
@@ -2802,41 +3321,46 @@ fn route(sh: &Arc<Shared>, req: &Req) -> (u16, &'static str, Vec<u8>) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
         },
-        ("GET", "/api/views") => match api_views(sh, &req.query) {
+        ("GET", "/api/views") => match views::api_views(sh, &req.query) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
         },
-
+        ("POST", "/api/views") => match views::api_views_set(sh, &req.body) {
+            Ok(v) => json(v),
+            Err(e) => json(json!({"error": format!("{e:#}")})),
+        },
         ("GET", "/api/menu") => match api_menu(sh, &req.query) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
         },
-
         ("POST", "/api/menu/invoke") => match api_menu_invoke(sh, &req.body) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
         },
-
+        ("GET", "/api/route") => match api_route(sh) {
+            Ok(v) => json(v),
+            Err(e) => json(json!({"error": format!("{e:#}")})),
+        },
+        ("POST", "/api/route") => match api_route_post(sh, &req.body) {
+            Ok(v) => json(v),
+            Err(e) => json(json!({"error": format!("{e:#}")})),
+        },
         ("GET", "/api/live") => match api_live(sh, &req.query) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
         },
-
         ("GET", "/api/dialogs") => match api_dialogs(sh, &req.query) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
         },
-
         ("GET", "/api/dialog") => match api_dialog(sh, &req.query) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
         },
-
         ("POST", "/api/dialog/invoke") => match api_dialog_invoke(sh, &req.body) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
         },
-
         ("POST", "/api/prop") => match api_prop_set(sh, &req.body) {
             Ok(v) => json(v),
             Err(e) => json(json!({"error": format!("{e:#}")})),
@@ -2999,6 +3523,7 @@ fn describe_pid(pid: u32) -> String {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--aircraft" => model = it.next().cloned().unwrap_or_default(),
+            "--ufo" => model = "UFO".to_string(),
             "--window" => window = true,
             _ => {}
         }
@@ -3103,33 +3628,6 @@ fn pids(instances: &[Instance]) -> String {
         .join(", ")
 }
 
-/// Does **our** launcher answer on `port`? A raw `GET /api/state` and a look for
-/// the two fields only this page has: no dependency, and a busy port belonging to
-/// something else is told apart from a launcher already running (C124).
-fn launcher_answers(port: u16) -> bool {
-    use std::io::{Read, Write};
-    let Ok(mut stream) = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{port}")
-            .parse()
-            .unwrap_or_else(|_| "127.0.0.1:1".parse().unwrap()),
-        Duration::from_millis(400),
-    ) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    if stream
-        .write_all(b"GET /api/state HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut body = String::new();
-    if stream.read_to_string(&mut body).is_err() {
-        return false;
-    }
-    body.contains("\"aircraft\"") && body.contains("\"presets\"")
-}
-
 /// Is the child in `slot` still running? The exit status is handed to `result`
 /// when it ends, so the page can tell a failed build from a good one.
 fn running_with(slot: &Mutex<Option<Child>>, result: Option<&Mutex<Option<bool>>>) -> bool {
@@ -3180,6 +3678,10 @@ fn log_command(sh: &Shared, prog: &Path, args: &[String]) {
 /// the list on purpose: an edit there does not touch a line of the renderer (and
 /// the page comes from the running launcher process), so asking for a rebuild on
 /// it would rebuild nothing and report "stale" for ever.
+///
+/// `assets/nasal` and `assets/overlay` are here because they are **embedded**
+/// (`include_str!` in `fg-assets`): editing a vendored `.nas` or a skip rule
+/// changes the binary exactly like a `.rs` does.
 const RENDERER_SOURCES: &[&str] = &[
     "crates/fgviewer",
     "crates/fg-render",
@@ -3189,6 +3691,8 @@ const RENDERER_SOURCES: &[&str] = &[
     "crates/fg-props",
     "crates/fg-nasal",
     "shaders",
+    "assets/nasal",
+    "assets/overlay",
 ];
 
 /// The newest source of the renderer, when it is newer than the `fgviewer`
@@ -3290,10 +3794,17 @@ fn stale_source(renderer: &Path, binary: &Path) -> Option<PathBuf> {
     }
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     let consider = |path: &Path, newest: &mut Option<(SystemTime, PathBuf)>| {
+        if is_test_only(path) {
+            return;
+        }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let source = name.ends_with(".rs")
             || name.ends_with(".wgsl")
             || name.ends_with(".html")
+            // Data embedded with `include_str!`: the vendored Nasal library and
+            // the aircraft overlay rules (`assets/nasal`, `assets/overlay`).
+            || name.ends_with(".nas")
+            || name.ends_with(".txt")
             || name == "Cargo.toml"
             || name == "Cargo.lock"
             || name == "rust-toolchain.toml";
@@ -3316,7 +3827,10 @@ fn stale_source(renderer: &Path, binary: &Path) -> Option<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                if entry.file_name().to_string_lossy() != "target" {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // `target` is the build output; `tests`/`benches`/`examples` are
+                // other cargo targets — they are not compiled into the binary.
+                if name != "target" && !is_test_dir(&name) {
                     stack.push(path);
                 }
                 continue;
@@ -3327,6 +3841,22 @@ fn stale_source(renderer: &Path, binary: &Path) -> Option<PathBuf> {
     newest
         .filter(|(when, _)| *when > built)
         .map(|(_, path)| path)
+}
+
+/// Files that no build of the **binary** looks at: unit-test modules
+/// (`*_tests.rs`, the convention of this crate) and integration-test folders.
+///
+/// Measured 2026-11-20: adding `nasal_modules_tests.rs` made *Avvia* refuse to
+/// run for ever — `cargo build` had nothing to relink, so the binary stayed older
+/// than a file the binary does not contain, and the page kept asking to build.
+fn is_test_only(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with("_tests.rs") || n.ends_with("_test.rs"))
+}
+
+fn is_test_dir(name: &str) -> bool {
+    matches!(name, "tests" | "benches" | "examples")
 }
 
 fn mtime(path: &Path) -> SystemTime {
@@ -3413,12 +3943,21 @@ fn main() -> Result<()> {
     let (thumbs, failed) = aircraft::ensure_thumbs(&mut catalog.catalog, &cache_dir.join("thumbs"));
     let _ = aircraft::save(&catalog.catalog, &cache_dir.join("airplanes.json"));
     let (models, variants) = (catalog.catalog.aircraft.len(), catalog.variants());
+    // Scenery: explicit launcher roots, else `FG_SCENERY`, else the folders
+    // this project uses (`~/fgfs-scenery/photoscenery`, `~/.fgfs/TerraSync`).
+    let scenery_roots = if args.scenery.is_empty() {
+        fg_sim::paths::scenery_roots()
+    } else {
+        args.scenery.clone()
+    };
+    let terrain_root = terrain_root_of(&scenery_roots);
     let shared = Arc::new(Shared {
         fgviewer: renderer.join("target/release/fgviewer"),
         decode: fg_sim::paths::decode_binobj()
             .unwrap_or_else(|| root.join("build/simgear/simgear/io/decode_binobj")),
         fgdata: fg_sim::paths::fgdata().unwrap_or_else(|| root.join("install/flightgear/fgdata")),
-        terrain_root: home().join(".fgfs/TerraSync"),
+        scenery_roots,
+        terrain_root,
         aircraft: Mutex::new(catalog),
         root,
         renderer,
@@ -3434,6 +3973,7 @@ fn main() -> Result<()> {
         stop_requested: std::sync::atomic::AtomicBool::new(false),
         memory: Mutex::new(memory),
         memory_path,
+        navdata: Mutex::new(None),
     });
 
     let url = format!("http://127.0.0.1:{}/", args.port);
@@ -3444,7 +3984,19 @@ fn main() -> Result<()> {
         let me = std::env::current_exe().unwrap_or_default();
         let others = viewer_instances(&me);
         if args.restart {
-            let stopped = stop_instances(&shared, &others);
+            let mut stopped = stop_instances(&shared, &others);
+            // A launcher started from another checkout (or a copy) has a
+            // different executable path: `viewer_instances` does not see it, but
+            // it is the one holding the port. Stop the port owner too.
+            if launcher_answers(args.port)
+                && let Some(pid) = port_pid::pid_listening_on(args.port)
+            {
+                let inst = vec![Instance {
+                    pid,
+                    what: describe_pid(pid),
+                }];
+                stopped += stop_instances(&shared, &inst);
+            }
             println!("fg-launcher: {stopped} launcher fermati, riavvio su {url}");
             let deadline = Instant::now() + Duration::from_secs(5);
             while launcher_answers(args.port) && Instant::now() < deadline {
@@ -3542,6 +4094,50 @@ mod tests {
     }
 
     #[test]
+    fn a_test_file_does_not_make_the_renderer_stale() {
+        // Measured 2026-11-20: a new `nasal_modules_tests.rs` (a test-only
+        // module) made *Avvia* refuse to start for ever — building had nothing
+        // to relink, so the binary stayed older than a file it does not contain.
+        // A folder of its own: the test below uses `fg-launcher-stale-{pid}`,
+        // and two tests of the same process share the pid.
+        let dir = std::env::temp_dir().join(format!(
+            "fg-launcher-stale-test-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("crates/fg-assets/src");
+        std::fs::create_dir_all(&lib).expect("mkdir");
+        let binary = dir.join("fgviewer");
+        std::fs::write(&binary, b"bin").expect("write");
+
+        let test_module = lib.join("nasal_modules_tests.rs");
+        std::fs::write(&test_module, b"// test").expect("write");
+        assert_eq!(
+            stale_source(&dir, &binary),
+            None,
+            "un modulo di test non entra nel binario (trovato: {:?})",
+            stale_source(&dir, &binary)
+        );
+
+        // A real source (and embedded data) does count.
+        let real = lib.join("nasal_host.rs");
+        std::fs::write(&real, b"// src").expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(stale_source(&dir, &binary), Some(real.clone()));
+
+        std::fs::remove_file(&real).expect("rm");
+        let data = dir.join("assets/nasal/std.nas");
+        std::fs::create_dir_all(data.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&data, b"// nas").expect("write");
+        assert_eq!(
+            stale_source(&dir, &binary),
+            Some(data),
+            "i dati incorporati con include_str! sono sorgenti"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn explicit_aircraft_root_wins_and_is_kept_when_empty() {
         let candidates = aircraft_candidates(Path::new("/new"), Path::new("/home/u"));
         let catalog = initial_catalog(Some(PathBuf::from("/nope/aerei")), candidates.clone());
@@ -3593,6 +4189,24 @@ mod tests {
                 live: false,
                 physics: true,
                 fg_host: "127.0.0.1:8080".into(),
+                time_gmt: "2026-11-22T22:00:00".into(),
+                exposure_ev: 1.25,
+                gauge_uv_scale: Some(0.05),
+                osm_roads: true,
+                osm_railways: false,
+                osm_buildings: true,
+                osm_trees: true,
+                osm_pylons: true,
+                osm_details: true,
+                osm_objects: true,
+                osm_detailed: true,
+                night_warm_pct: 40,
+                night_sodium_pct: 10,
+                night_led_pct: 50,
+                night_warm_br: 120,
+                night_sodium_br: 80,
+                night_led_br: 100,
+                ufo: true,
             }),
             ..Memory::default()
         };
@@ -3605,7 +4219,17 @@ mod tests {
             (camera.width, camera.frames, camera.view),
             (1280, 1, Some(2))
         );
-        assert!(back.options.as_ref().expect("options").physics);
+        let back_opts = back.options.as_ref().expect("options");
+        assert!(back_opts.physics);
+        assert_eq!(back_opts.exposure_ev, 1.25);
+        assert_eq!(back_opts.gauge_uv_scale, Some(0.05));
+        assert!(back_opts.osm_roads && !back_opts.osm_railways && back_opts.osm_buildings);
+        assert!(back_opts.osm_detailed);
+        assert!(back_opts.osm_trees && back_opts.osm_pylons && back_opts.osm_details);
+        assert!(back_opts.osm_objects);
+        assert!(back_opts.ufo);
+        assert_eq!(back_opts.night_warm_pct, 40);
+        assert_eq!(back_opts.night_sodium_br, 80);
         // Un gruppo solo: gli altri restano come sono.
         let mut memory = back;
         memory.merge(Memory {
@@ -3618,6 +4242,27 @@ mod tests {
             "/tmp/LOWI.btg.gz"
         );
         assert!(!memory.saved.is_empty(), "ogni scrittura data la memoria");
+    }
+
+    #[test]
+    fn a_launcher_write_keeps_the_viewer_screenshot_folder() {
+        let path = std::env::temp_dir().join(format!("fg-memory-shot-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"aircraft":"A/B","screenshot_dir":"/tmp/shots"}"#).unwrap();
+        write_memory(
+            &path,
+            &Memory {
+                aircraft: Some("C/D".into()),
+                ..Memory::default()
+            },
+        )
+        .unwrap();
+        let back = read_memory(&path).expect("memory");
+        assert_eq!(back.aircraft.as_deref(), Some("C/D"));
+        assert_eq!(
+            back.screenshot_dir.as_deref(),
+            Some(Path::new("/tmp/shots"))
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -3752,6 +4397,53 @@ mod tests {
                 "the page calls `{name}(…)` but defines no `function {name}(`"
             );
         }
+    }
+
+    #[test]
+    fn the_hud_switch_and_its_file_travel_to_the_renderer() {
+        // The page's checkbox and file field reach `RunOpts`, which the run turns
+        // into `--enable-hud` + `--prop /sim/hud/path=…`; the default is off.
+        let o = RunOpts::from_json(&serde_json::json!({
+            "aircraft": "G91-R1B_HD/G91-R1B",
+            "hud": true,
+            "hud_path": "Huds/developer.xml",
+        }))
+        .expect("options");
+        assert!(o.hud);
+        assert_eq!(o.hud_path, "Huds/developer.xml");
+        let off = RunOpts::from_json(&serde_json::json!({"aircraft": "x"})).expect("options");
+        assert!(!off.hud);
+        assert!(off.hud_path.is_empty());
+    }
+
+    #[test]
+    fn the_time_of_day_travels_to_the_renderer() {
+        // `/sim/time/gmt` is FG's property: the viewer derives the sun from it
+        // (`fgviewer/src/ephemeris.rs`), so a night bench needs no FlightGear.
+        let v: Value = serde_json::from_str(r#"{"time_gmt": "2026-11-22T22:00:00"}"#).unwrap();
+        let o = RunOpts::from_json(&v).expect("options");
+        assert_eq!(o.time_gmt, "2026-11-22T22:00:00");
+        let empty: Value = serde_json::from_str("{}").unwrap();
+        let off = RunOpts::from_json(&empty).expect("options");
+        assert!(off.time_gmt.is_empty(), "empty = system clock");
+    }
+
+    #[test]
+    fn a_flight_plan_travels_to_the_renderer() {
+        // `--flight-plan` is FG's own option and the route manager reads it at
+        // start-up: the page's field must reach `RunOpts` (which the run uses to
+        // build the command line) and an empty field must mean "no route".
+        let o = RunOpts::from_json(&serde_json::json!({
+            "aircraft": "G91-R1B_HD/G91-R1B",
+            "flight_plan": "/tmp/loww.fplan",
+            "activate_route": true,
+        }))
+        .expect("options");
+        assert_eq!(o.flight_plan, "/tmp/loww.fplan");
+        assert!(o.activate_route);
+        let empty = RunOpts::from_json(&serde_json::json!({"aircraft": "x"})).expect("options");
+        assert!(empty.flight_plan.is_empty());
+        assert!(!empty.activate_route);
     }
 
     #[test]

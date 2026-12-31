@@ -47,6 +47,68 @@ pub fn ecef_to_geod(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
     (lat.to_degrees(), lon.to_degrees(), alt)
 }
 
+/// WGS84 direct geodesic (Vincenty): destination from `(lat_deg, lon_deg)` on
+/// the given azimuth (degrees clockwise from north) after `distance_m`.
+///
+/// FG's UFO flight model moves with SimGear's `geo_direct_wgs_84`; this is the
+/// same ellipsoid (`WGS84_A`, `WGS84_F`) and the same direct problem.
+pub fn direct_geod(lat_deg: f64, lon_deg: f64, azimuth_deg: f64, distance_m: f64) -> (f64, f64) {
+    let a = WGS84_A;
+    let f = WGS84_F;
+    let b = a * (1.0 - f);
+    let phi1 = lat_deg.to_radians();
+    let alpha1 = azimuth_deg.to_radians();
+    let tan_u1 = (1.0 - f) * phi1.tan();
+    let cos_u1 = 1.0 / (1.0 + tan_u1 * tan_u1).sqrt();
+    let sin_u1 = tan_u1 * cos_u1;
+    let sigma1 = tan_u1.atan2(alpha1.cos());
+    let sin_alpha = cos_u1 * alpha1.sin();
+    let cos2_alpha = 1.0 - sin_alpha * sin_alpha;
+    let u2 = cos2_alpha * (a * a - b * b) / (b * b);
+    let big_a = 1.0 + u2 / 16384.0 * (4096.0 + u2 * (-768.0 + u2 * (320.0 - 175.0 * u2)));
+    let big_b = u2 / 1024.0 * (256.0 + u2 * (-128.0 + u2 * (74.0 - 47.0 * u2)));
+    let mut sigma = distance_m / (b * big_a);
+    for _ in 0..100 {
+        let two_sigma_m = 2.0 * sigma1 + sigma;
+        let c2 = two_sigma_m.cos();
+        let (sin_s, cos_s) = sigma.sin_cos();
+        let delta_sigma = big_b
+            * sin_s
+            * (c2
+                + big_b / 4.0
+                    * (cos_s * (-1.0 + 2.0 * c2 * c2)
+                        - big_b / 6.0
+                            * c2
+                            * (-3.0 + 4.0 * sin_s * sin_s)
+                            * (-3.0 + 4.0 * c2 * c2)));
+        let next = distance_m / (b * big_a) + delta_sigma;
+        if (next - sigma).abs() < 1e-12 {
+            sigma = next;
+            break;
+        }
+        sigma = next;
+    }
+    let two_sigma_m = 2.0 * sigma1 + sigma;
+    let (sin_sigma, cos_sigma) = sigma.sin_cos();
+    let cos2sm = two_sigma_m.cos();
+    let tmp = sin_u1 * sin_sigma - cos_u1 * cos_sigma * alpha1.cos();
+    let phi2 = (sin_u1 * cos_sigma + cos_u1 * sin_sigma * alpha1.cos())
+        .atan2((1.0 - f) * sin_alpha.hypot(tmp));
+    let lambda =
+        (sin_sigma * alpha1.sin()).atan2(cos_u1 * cos_sigma - sin_u1 * sin_sigma * alpha1.cos());
+    let big_c = f / 16.0 * cos2_alpha * (4.0 + f * (4.0 - 3.0 * cos2_alpha));
+    let l = lambda
+        - (1.0 - big_c)
+            * f
+            * sin_alpha
+            * (sigma
+                + big_c
+                    * sin_sigma
+                    * (cos2sm + big_c * cos_sigma * (-1.0 + 2.0 * cos2sm * cos2sm)));
+    let lon = (lon_deg + l.to_degrees() + 540.0).rem_euclid(360.0) - 180.0;
+    (phi2.to_degrees(), lon)
+}
+
 /// Local ENU basis at a geodetic position: east, north, up (unit vectors).
 pub fn enu_basis(lat_deg: f64, lon_deg: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let lat = lat_deg.to_radians();
@@ -226,6 +288,7 @@ mod tests {
             casts_shadow: true,
             wrap: true,
             double_sided: true,
+            night_color: Vec::new(),
         };
         let origin = geod_to_ecef(47.25, 11.33, 0.0);
         let mut baked = crate::Scene::new();
@@ -279,5 +342,24 @@ mod tests {
         assert!(dot(e, n).abs() < 1e-12);
         assert!((dot(e, e) - 1.0).abs() < 1e-12);
         assert!((dot(u, u) - 1.0).abs() < 1e-12);
+    }
+    #[test]
+    fn direct_geod_matches_known_distances_and_azimuths() {
+        // One degree of latitude at the equator is ~110.574 km; one degree of
+        // longitude there ~111.320 km.
+        let (lat, lon) = direct_geod(0.0, 0.0, 0.0, 110_574.0);
+        assert!((lat - 1.0).abs() < 1e-3, "{lat}");
+        assert!(lon.abs() < 1e-6, "{lon}");
+        let (lat, lon) = direct_geod(0.0, 0.0, 90.0, 111_320.0);
+        assert!(lat.abs() < 1e-6, "{lat}");
+        assert!((lon - 1.0).abs() < 1e-3, "{lon}");
+        // 10 km east of LOWI: the ECEF chord is 10 km (the ellipsoid differs
+        // from the chord by less than 10 m over this distance).
+        let (la, lo) = direct_geod(47.2588, 11.3309, 90.0, 10_000.0);
+        let a = geod_to_ecef(47.2588, 11.3309, 0.0);
+        let b = geod_to_ecef(la, lo, 0.0);
+        let chord = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        assert!((chord - 10_000.0).abs() < 10.0, "chord {chord} m");
+        assert!(lo > 11.3309 && la < 47.2588);
     }
 }

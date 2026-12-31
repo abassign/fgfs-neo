@@ -95,6 +95,29 @@ impl Default for Material {
     }
 }
 
+impl Material {
+    /// Replace the colour channels a `<material>` animation supplies; the
+    /// values are replacements, not multipliers (FG semantics).
+    pub fn apply_colors(
+        &mut self,
+        diffuse: Option<[f32; 3]>,
+        ambient: Option<[f32; 3]>,
+        specular: Option<[f32; 3]>,
+        emissive: Option<[f32; 3]>,
+    ) {
+        for (dst, src) in [
+            (&mut self.diffuse, diffuse),
+            (&mut self.ambient, ambient),
+            (&mut self.specular, specular),
+            (&mut self.emissive, emissive),
+        ] {
+            if let Some(c) = src {
+                *dst = c;
+            }
+        }
+    }
+}
+
 /// A light the aircraft declares (`<light>` in its model XMLs, C78).
 ///
 /// Positions and directions are in **model space** (FG: X aft, Y right, Z up);
@@ -103,8 +126,11 @@ impl Default for Material {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Light {
     pub position: [f32; 3],
-    /// rgb in 0..1
-    pub color: [f32; 3],
+    /// FG's legacy light channels (`ambient`/`diffuse`/`specular`), raw values.
+    pub ambient: [f32; 3],
+    pub diffuse: [f32; 3],
+    pub specular: [f32; 3],
+    /// Current intensity: the `<dim-factor>` value (0 = off).
     pub intensity: f32,
     /// Spot direction (model space); ignored for point lights.
     pub direction: [f32; 3],
@@ -112,6 +138,8 @@ pub struct Light {
     pub attenuation: [f32; 3],
     pub spot: bool,
     pub spot_exponent: f32,
+    /// Cosine of `<spot-cutoff>`: outside the cone the light contributes zero.
+    pub spot_cutoff_cos: f32,
     /// World-space radius used to keep the shader finite: 1/(c+l*d+q*d²).
     pub range: f32,
 }
@@ -120,12 +148,15 @@ impl Default for Light {
     fn default() -> Self {
         Self {
             position: [0.0; 3],
-            color: [1.0; 3],
+            ambient: [0.0; 3],
+            diffuse: [1.0; 3],
+            specular: [0.0; 3],
             intensity: 1.0,
             direction: [0.0, 0.0, -1.0],
             attenuation: [1.0, 0.0, 0.0],
             spot: false,
             spot_exponent: 1.0,
+            spot_cutoff_cos: -1.0,
             range: 100.0,
         }
     }
@@ -143,6 +174,9 @@ pub enum Blend {
     /// Coplanar decal (runway markings): alpha blended, drawn with a negative
     /// depth bias so it wins against the surface underneath.
     Decal,
+    /// Alpha-tested opaque geometry (foliage billboards, C224): drawn in the
+    /// opaque pass, the shader discards texels below alpha 0.5.
+    Cutout,
 }
 
 /// One drawable chunk with a single material and optional texture.
@@ -156,6 +190,9 @@ pub struct Mesh {
     pub material: Material,
     /// Resolved on-disk texture path, if the loader found it.
     pub texture: Option<PathBuf>,
+    /// Optional per-vertex night spill light (RGB, one entry per position;
+    /// empty = none). C230: street-light spill baked from road lamps.
+    pub night_color: Vec<[f32; 3]>,
     /// Transparency class, decided by the loader from AC3D `trans`, the
     /// `<transparency>` material blocks and the `<effect>` inheritance.
     pub blend: Blend,
@@ -269,14 +306,24 @@ impl Scene {
 #[derive(Clone, Copy, Debug)]
 pub struct MeshPose {
     pub model: Mat4,
-    /// Multiplier on the albedo (material `<diffuse>` animations).
+    /// Multiplier on the albedo, or the replacement colour when
+    /// `diffuse_replace` is set (material `<diffuse>` animations).
     pub diffuse: [f32; 3],
+    /// True when an animation supplied `<diffuse>`: in FG it *replaces* the
+    /// AC3D material colour (the vertex colour), it does not multiply it.
+    pub diffuse_replace: bool,
     /// Additive emission (material `<emission>` animations, lamps).
     pub emission: [f32; 3],
-    /// Multiplier on the ambient term (material `<ambient>` animations).
+    /// Ambient colour, or the multiplier when `ambient_replace` is false.
     pub ambient: [f32; 3],
-    /// Multiplier on the specular term (material `<specular>` animations).
+    /// True when an animation supplied `<ambient>`: it *replaces* the AC3D
+    /// material ambient (FG semantics), like `diffuse_replace`.
+    pub ambient_replace: bool,
+    /// Specular colour, or the multiplier when `specular_replace` is false.
     pub specular: [f32; 3],
+    /// True when an animation supplied `<specular>`: it replaces the AC3D
+    /// material specular.
+    pub specular_replace: bool,
     /// 0 = invisible, 1 = opaque (material `<transparency>` animations).
     pub alpha: f32,
     /// `textranslate`: offset in unità di texture (u, v).
@@ -303,9 +350,12 @@ impl Default for MeshPose {
         Self {
             model: Mat4::IDENTITY,
             diffuse: [1.0; 3],
+            diffuse_replace: false,
             emission: [0.0; 3],
             ambient: [1.0; 3],
+            ambient_replace: false,
             specular: [1.0; 3],
+            specular_replace: false,
             alpha: 1.0,
             uv_offset: [0.0; 2],
             uv_rotate_deg: 0.0,
@@ -329,6 +379,29 @@ impl MeshPose {
             model: Mat4::from_scale(Vec3::ZERO) * model,
             ..Default::default()
         }
+    }
+
+    /// Effective colour of one material channel: an animation **replaces**
+    /// the AC3D value (FG semantics); without one the pose multiplies it.
+    fn channel(base: [f32; 3], value: [f32; 3], replace: bool) -> [f32; 3] {
+        if replace {
+            value
+        } else {
+            [base[0] * value[0], base[1] * value[1], base[2] * value[2]]
+        }
+    }
+
+    /// Base colour for a baked mesh (see [`Self::channel`]).
+    pub fn diffuse_colour(&self, base: [f32; 3]) -> [f32; 3] {
+        Self::channel(base, self.diffuse, self.diffuse_replace)
+    }
+
+    pub fn ambient_colour(&self, base: [f32; 3]) -> [f32; 3] {
+        Self::channel(base, self.ambient, self.ambient_replace)
+    }
+
+    pub fn specular_colour(&self, base: [f32; 3]) -> [f32; 3] {
+        Self::channel(base, self.specular, self.specular_replace)
     }
 }
 
@@ -361,6 +434,7 @@ mod tests {
             casts_shadow: true,
             wrap: true,
             double_sided: true,
+            night_color: Vec::new(),
         };
         let b = mesh.bounds();
         assert_eq!(b.min, Vec3::ZERO);

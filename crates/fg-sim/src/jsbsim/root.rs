@@ -109,6 +109,19 @@ pub fn prepare_root(cfg: &Config) -> anyhow::Result<PathBuf> {
     link_dir_xml(&generic.join("Systems"), &root.join("systems"))?;
     link_dir_xml(&cfg.aircraft_dir.join("Systems"), &root.join("systems"))?;
 
+    // FG's controls→FCS glue needs its input nodes to **exist when the model is
+    // loaded**: in FG they are `FGControls`' tied properties (created before the
+    // model runs), here nothing creates them, so JSBSim's `<output>` list drops
+    // the column ("No node found for controls/engines/engine/throttle") and the
+    // aircraft's own systems have no node to write — the engine stays at idle
+    // whatever the autopilot asks (C169). `--property` does not help: FG's
+    // JSBSim wrapper applies it only to names containing "simulation"
+    // (`src/FDM/JSBSim/JSBSim.cpp`). A `<property>` declaration in a system does
+    // create it, at load, before the outputs are set up.
+    std::fs::write(
+        root.join("systems/renderer-glue.xml"),
+        glue_system(&cfg.glue_inputs),
+    )?;
     std::fs::write(root.join("init.xml"), init_xml(&cfg.initial))?;
     Ok(root)
 }
@@ -152,6 +165,9 @@ fn with_inputs_and_outputs(xml: &str, cfg: &Config) -> String {
             "    <output name=\"127.0.0.1\" type=\"SOCKET\" port=\"{port}\" protocol=\"UDP\" rate=\"{rate}\">\n{props}    </output>\n"
         ));
     }
+    // FG's controls→FCS glue: the system that *declares* its input nodes at load
+    // (see `prepare_root`), so the CSV stream can resolve them.
+    let _ = &cfg.glue_inputs;
     let elements = format!(
         "\n    <!-- renderer 2026 (C73/C106): state via FGNetFDM, commands via SOCKET, \
          animated properties via a CSV stream -->\n    \
@@ -159,10 +175,52 @@ fn with_inputs_and_outputs(xml: &str, cfg: &Config) -> String {
          <output name=\"127.0.0.1\" type=\"FLIGHTGEAR\" port=\"{}\" protocol=\"udp\" rate=\"{}\"/>\n{stream}",
         cfg.ctrl_port, cfg.fdm_port, cfg.rate_hz
     );
-    match xml.rfind("</fdm_config>") {
-        Some(at) => format!("{}{}{}", &xml[..at], elements, &xml[at..]),
+    // The glue's nodes must exist **before** the aircraft's systems are parsed:
+    // in FG `FGControls` creates them, then the model loads and its
+    // `<switch><output>/controls/…</output>` finds them. Creating them later
+    // (or letting the FCS create them) leaves the switch writing a node the
+    // stream does not publish (C169).
+    let glue = if cfg.glue_inputs.is_empty() {
+        String::new()
+    } else {
+        "\n    <system file=\"renderer-glue\"/><!-- renderer 2026: FG's control nodes, C169 -->\n"
+            .to_string()
+    };
+    // After the opening tag of `<fdm_config>` — the *first child* of the model,
+    // so the nodes exist before the aircraft's systems are parsed. (Slicing at
+    // the first `>` of the file put it before `<fdm_config>`, outside the
+    // document element: JSBSim answered "terminated with an unknown exception",
+    // which the `tests/g91_throttle_glue.rs` diagnostic caught.)
+    let with_glue = match xml.find("<fdm_config").and_then(|at| xml[at..].find('>')) {
+        Some(at) => {
+            let at = xml[..]
+                .find("<fdm_config")
+                .map(|start| start + at)
+                .unwrap_or_default();
+            format!("{}{}{}", &xml[..at + 1], glue, &xml[at + 1..])
+        }
         None => xml.to_string(),
+    };
+    match with_glue.rfind("</fdm_config>") {
+        Some(at) => format!("{}{}{}", &with_glue[..at], elements, &with_glue[at..]),
+        None => with_glue,
     }
+}
+
+/// The `<system>` that creates the glue's input nodes, with FG's defaults (0).
+/// The names keep the leading `/`: that is the node the aircraft's systems write
+/// (FG's own tree), not the `/fdm/jsbsim/…` one a relative name would reach.
+fn glue_system(properties: &[String]) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\"?>\n<!-- renderer 2026: the nodes FlightGear creates for the aircraft (C169) -->\n<system name=\"renderer-glue\">\n",
+    );
+    for property in properties {
+        out.push_str(&format!(
+            "  <property value=\"0.0\">{property}</property>\n"
+        ));
+    }
+    out.push_str("</system>\n");
+    out
 }
 
 #[cfg(test)]
@@ -181,6 +239,7 @@ mod tests {
             model_xml: PathBuf::from("/ac/G91-R1B-JSBSim.xml"),
             initial: Initial::parked(47.0, 11.0, 500.0, 80.0),
             seed: Vec::new(),
+            glue_inputs: Vec::new(),
             fdm_port: 5510,
             ctrl_port: 5511,
             rate_hz: 128,
@@ -227,6 +286,7 @@ mod tests {
             model_xml: aircraft.join("G91-R1B-JSBSim.xml"),
             initial: Initial::parked(47.0, 11.0, 500.0, 80.0),
             seed: Vec::new(),
+            glue_inputs: Vec::new(),
             fdm_port: 6610,
             ctrl_port: 6611,
             rate_hz: 128,

@@ -1,0 +1,11 @@
+/target
+/.git
+/data
+/assets/cache
+/assets/debug
+/test
+/test.sh
+*.png
+!assets/reference/**/*.png
+__pycache__
+*.pyc

@@ -1,0 +1,13 @@
+[package]
+name = "fg-route"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+fg-navdata = { path = "../fg-navdata" }
+fg-props = { path = "../fg-props" }
+log.workspace = true
+roxmltree.workspace = true

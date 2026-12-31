@@ -131,6 +131,9 @@ cargo test --workspace
 ./scripts/nasal-parse.sh       # copertura del parser sui .nas veri
 ./scripts/reset-cache.sh       # cosa azzerare (ed elenco); --all sposta in /tmp
 ./scripts/precision-check.sh   # only if you touch cameras/transforms (C97)
+./scripts/taa-motion-check.sh  # only if you touch TAA/cameras: ghosting in motion (§9)
+./scripts/bloom-check.sh      # only if you touch the HDR chain: the glow must stay local (C171)
+./scripts/lights-check.sh     # only if you touch lighting: no light dropped, cabin lit (C175)
 ```
 
 ## Budget di riferimento (F1)

@@ -80,6 +80,9 @@ pub struct Loop {
     rates: rates::RateTable,
     measured_at: Instant,
     rate_dt: Instant,
+    /// FG's controls→FCS copy (`JSBSim::copyFromControls`): the aircraft's
+    /// systems write `controls/…`, the engine reads `fcs/…-cmd-norm`.
+    glue: crate::jsbsim::glue::Glue,
 }
 
 impl Loop {
@@ -113,6 +116,7 @@ impl Loop {
             rates: rates::RateTable::new(1.0 / 128.0),
             measured_at: Instant::now(),
             rate_dt: Instant::now(),
+            glue: crate::jsbsim::glue::Glue::default(),
         }
     }
 
@@ -252,6 +256,16 @@ impl Loop {
             // A complete set: a property that disappeared must disappear here
             // too, or a removed FG node would linger in the tree for ever.
             Payload::Complete => self.props = accepted.into_iter().collect(),
+        }
+        // FG's glue: what the aircraft's own systems wrote into `controls/…`
+        // becomes the FCS input JSBSim reads (one tree in FG, two here). Sent
+        // only when it changes, and before the state packet is published so a
+        // control moved by a script reaches the physics within the same pass.
+        for (target, value) in self.glue.apply(&self.props) {
+            match link.apply(Command::Set(target.clone(), value)) {
+                Ok(()) => log::debug!("FDM: glue {target} = {value:.3}"),
+                Err(e) => log::warn!("FDM: glue {target}: {e}"),
+            }
         }
         if let Some(state) = pump.state {
             // FG publishes its own state into the tree after every step

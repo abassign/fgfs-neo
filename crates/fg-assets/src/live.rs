@@ -185,6 +185,19 @@ impl LiveModel {
         self.lights.len()
     }
 
+    /// I driver delle luci (`<dim-factor>` delle `<light>`): senza chiederli
+    /// all'FDM il renderer non saprebbe mai che una luce si è accesa (C177).
+    pub fn light_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .lights
+            .iter()
+            .flat_map(|(_, light)| light.property_paths())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Every property the animations read (drivers, not conditions), for the
     /// whole model: these are the values FG keeps in `/fdm/jsbsim/**`.
     pub fn animation_paths(&self) -> Vec<String> {
@@ -328,12 +341,15 @@ impl LiveModel {
                     }
                     if let Some(d) = mp.diffuse {
                         pose.diffuse = d;
+                        pose.diffuse_replace = true;
                     }
                     if let Some(a) = mp.ambient {
                         pose.ambient = a;
+                        pose.ambient_replace = true;
                     }
                     if let Some(sp) = mp.specular {
                         pose.specular = sp;
+                        pose.specular_replace = true;
                     }
                     varied = true;
                 }
@@ -411,14 +427,10 @@ impl LiveModel {
             if pose.alpha < 0.999 {
                 mesh.blend = Blend::Alpha;
             }
-            for k in 0..3 {
-                mesh.material.diffuse[k] *= pose.diffuse[k];
-            }
+            mesh.material.diffuse = pose.diffuse_colour(mesh.material.diffuse);
             mesh.material.emissive = pose.emission;
-            for k in 0..3 {
-                mesh.material.ambient[k] *= pose.ambient[k];
-                mesh.material.specular[k] *= pose.specular[k];
-            }
+            mesh.material.ambient = pose.ambient_colour(mesh.material.ambient);
+            mesh.material.specular = pose.specular_colour(mesh.material.specular);
             scene.push(mesh);
         }
         log::debug!(
@@ -546,8 +558,10 @@ impl Builder {
         }
         // Luci procedurali del file (cabina, beacon, fari): in FG le raccoglie
         // SGLightBin in `/scenery/lights`; senza, gli interni restano neri (C78).
-        if text.contains("<light>") {
-            for light in crate::lights::parse_lights(&text) {
+        if text.contains("<light>") || text.contains("<type>light</type>") {
+            for mut light in crate::lights::parse_lights(&text) {
+                // File/model space -> the hierarchy of `<offsets>` (G91 root z -0.45).
+                light.transform(transform);
                 self.lights.push((gates.to_vec(), light));
             }
         }
@@ -635,6 +649,21 @@ impl Builder {
                 "modello saltato ({}): {fg_path}",
                 if is_effect { "effetto" } else { "filtro" }
             );
+            // Un rig di effetti è **geometria** finta (il quad di glow, che
+            // saltiamo) ma può dichiarare `<light>`: quelle sono dato, e senza
+            // di loro il faro di posizione, il beacon e il faro dei carrelli
+            // non esistono proprio (le loro `.xml` stanno tutte sotto
+            // `Effects/lights/`). Si leggono e si tengono.
+            if is_effect
+                && let Some(path) = resolve_path(base, root, fg_path)
+                && let Ok(text) = std::fs::read_to_string(&path)
+                && text.contains("<light>")
+            {
+                for light in crate::lights::parse_lights(&text) {
+                    self.lights
+                        .push((gates.to_vec(), light.transformed(transform)));
+                }
+            }
             return Ok(());
         }
         let Some(path) = resolve_path(base, root, fg_path) else {
@@ -796,6 +825,8 @@ impl Builder {
 
                 let first = self.ops.len();
                 self.ops.extend(animations.ops().iter().cloned());
+                // Volumi di luce (glow finto di FG) scartati in questo file.
+                let mut dropped_lights = 0usize;
                 for mut mesh in part.meshes {
                     // Vetri e collimatori: in FG sono trasparenti (effetto
                     // `glass`/`transparent` o materiale con alpha). Se il nome
@@ -816,6 +847,15 @@ impl Builder {
                         }
                     }
                     if let Some(info) = effects.get(&normalize_name(&mesh.name)) {
+                        if info.light {
+                            dropped_lights += 1;
+                            log::debug!(
+                                "volume di luce non disegnato (glow da bloom): {} in {}",
+                                mesh.name,
+                                path.display()
+                            );
+                            continue;
+                        }
                         mesh.blend = info.blend;
                         if !info.cull {
                             mesh.double_sided = true;
@@ -842,6 +882,13 @@ impl Builder {
                         gates: gates.to_vec(),
                     });
                     self.scene.meshes.push(mesh);
+                }
+                if dropped_lights > 0 {
+                    log::info!(
+                        "{} volumi di luce (glow finto di FG) non disegnati: {}",
+                        dropped_lights,
+                        path.display()
+                    );
                 }
             }
             _ => log::debug!("modello ignorato ({ext}): {}", path.display()),
@@ -894,12 +941,31 @@ fn expand_transformed(bounds: &mut Aabb, mesh: &Mesh, m: &Mat4) {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EffectInfo {
     pub blend: Blend,
+    /// The mesh is a **light volume**: FG's fake glow, a quad drawn by
+    /// `Effects/procedural-light` (additive, no depth write, radial falloff).
+    /// Our glow comes from `fg-render/src/bloom.rs`, so these quads must not be
+    /// drawn at all — otherwise they are flat plates over the panel.
+    ///
+    /// The loader already skips the models that *live* under an `Effects/`
+    /// directory, but that is a path test: identical quads sit next to their
+    /// gauges (`Cockpit/Gauges/PHI/procedural_light_PHI_yellow.xml`,
+    /// `Canopy/Gauges/SFOM_83A/procedural_light_gun_cross.xml`,
+    /// `Parts/Accessories/StandIlluminatorALS.xml`) and used to be drawn as solid
+    /// geometry. This flag makes the test follow the *effect*, wherever it is.
+    pub light: bool,
     /// `false` quando l'effetto lascia il culling disattivato (o non lo risolve):
     /// in FG un `<use>cull-face</use>` senza `<parameter>` cade sul default del
     /// tipo (0 = off), e molti `.eff` degli aerei sono stub che non lo dichiarano
     /// (C88). Le coperture nere della consolle del G91 si vedono "al contrario"
     /// proprio per questo.
     pub cull: bool,
+}
+
+/// FG's glow quads inherit from an effect called `procedural-light*`
+/// (`Effects/procedural-light.eff` and the per-light `.eff` that inherit it).
+fn is_light_effect(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("procedural-light") || n.contains("procedural_light")
 }
 
 fn parse_effects(node: roxmltree::Node<'_, '_>) -> std::collections::HashMap<String, EffectInfo> {
@@ -936,6 +1002,7 @@ fn parse_effects(node: roxmltree::Node<'_, '_>) -> std::collections::HashMap<Str
         };
         let info = EffectInfo {
             blend: effect_blend(&inherits).unwrap_or(Blend::Opaque),
+            light: is_light_effect(&inherits),
             cull,
         };
         for name in effect
@@ -1061,6 +1128,7 @@ mod tests {
             casts_shadow: true,
             wrap: true,
             double_sided: false,
+            night_color: Vec::new(),
         };
         if flip {
             for n in &mut mesh.normals {
@@ -1175,5 +1243,46 @@ mod tests {
         props.set("/gear/position-norm", fg_props::PropValue::Float(0.8));
         assert_eq!(live.bake(&props).meshes.len(), 2);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// The lights' drivers must travel to the FDM (C177): without them the
+    /// renderer never learns that a cabin light was switched on.
+    #[test]
+    fn a_light_publishes_its_drivers() {
+        let lights = crate::lights::parse_lights(
+            r#"<PropertyList><light>
+                 <name>canopy-uv-sx</name><type>point</type>
+                 <dim-factor>/fdm/jsbsim/systems/lightning/light-uv-instrument</dim-factor>
+               </light></PropertyList>"#,
+        );
+        assert_eq!(lights.len(), 1);
+        assert_eq!(
+            lights[0].property_paths(),
+            vec!["/fdm/jsbsim/systems/lightning/light-uv-instrument".to_string()]
+        );
+    }
+
+    /// The bypass must follow the **effect**, not the directory (C171c): those
+    /// quads are FG's fake glow, a 2 m plate that our bloom replaces. Drawn, they
+    /// were the "solid white panel" over the cockpit instruments.
+    #[test]
+    fn light_volumes_are_recognised_by_their_effect_name() {
+        for name in [
+            "procedural-light-nav-left",
+            "procedural_light_cockpit_gauge_spot_yellow",
+            "procedural_light_gun_cross",
+            "procedural_light_PHI_yellow",
+            "procedural-light-nav-tail-yellow",
+        ] {
+            assert!(is_light_effect(name), "{name} is a light volume");
+        }
+        for name in [
+            "Effects/model-transparent",
+            "Aircraft/G91-R1B_HD/Models/Effects/exterior/interior-glass",
+            "Effects/reflect",
+            "flame_OrpheusMK803",
+        ] {
+            assert!(!is_light_effect(name), "{name} is not a light volume");
+        }
     }
 }

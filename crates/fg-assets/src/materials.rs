@@ -31,9 +31,20 @@ pub struct MaterialTexture {
     pub wrap: bool,
 }
 
-#[derive(Debug, Default)]
+/// Tree-list material parameters (`<tree-texture>`, varieties, size).
+#[derive(Debug, Clone)]
+pub struct TreeTexture {
+    pub texture: PathBuf,
+    pub varieties: f32,
+    pub height_m: f32,
+    pub width_m: f32,
+    pub range_m: f32,
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct MaterialLibrary {
     textures: HashMap<String, MaterialTexture>,
+    trees: HashMap<String, TreeTexture>,
     /// How many definitions were seen (diagnostics).
     pub definitions: usize,
 }
@@ -119,6 +130,35 @@ impl MaterialLibrary {
                 .and_then(|n| n.text())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            // Tree-list materials (`TREE_LIST <file> <material>`): keep the
+            // atlas and parameters even when there is no terrain texture set.
+            let tree_tex = mat
+                .children()
+                .find(|n| n.is_element() && n.has_tag_name("tree-texture"))
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(tt) = tree_tex
+                && let Some(path) = resolve_texture(fgdata, tt)
+            {
+                let tnum = |tag: &str, default: f32| -> f32 {
+                    mat.children()
+                        .find(|n| n.is_element() && n.has_tag_name(tag))
+                        .and_then(|n| n.text())
+                        .and_then(|t| t.trim().parse::<f32>().ok())
+                        .unwrap_or(default)
+                };
+                let entry = TreeTexture {
+                    texture: path,
+                    varieties: tnum("tree-varieties", 8.0).max(1.0),
+                    height_m: tnum("tree-height-m", 25.0).max(1.0),
+                    width_m: tnum("tree-width-m", 15.0).max(1.0),
+                    range_m: tnum("tree-range-m", 20000.0).max(50.0),
+                };
+                for name in &names {
+                    self.trees.insert((*name).to_string(), entry.clone());
+                }
+            }
             let Some(tex) = tex else { continue };
             let Some(path) = resolve_texture(fgdata, tex) else {
                 log::debug!("materiali: texture non trovata per {names:?}: {tex}");
@@ -153,6 +193,23 @@ impl MaterialLibrary {
 
     pub fn texture(&self, material: &str) -> Option<&MaterialTexture> {
         self.textures.get(material)
+    }
+
+    /// Tree-list material (`<tree-texture>`, `<tree-varieties>`, sizes).
+    pub fn tree(&self, material: &str) -> Option<&TreeTexture> {
+        self.trees.get(material)
+    }
+
+    /// Fallback tree material when a region did not define one.
+    pub fn default_tree(fgdata: &Path) -> Option<TreeTexture> {
+        let png = fgdata.join("Textures/Trees/deciduous-alt.png");
+        png.is_file().then_some(TreeTexture {
+            texture: png,
+            varieties: 8.0,
+            height_m: 25.0,
+            width_m: 15.0,
+            range_m: 20000.0,
+        })
     }
 
     pub fn len(&self) -> usize {

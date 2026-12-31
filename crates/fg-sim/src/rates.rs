@@ -151,9 +151,24 @@ impl Classes {
     /// script's `getprop` returns `nil` and the mechanism it drives stops
     /// silently. A cache learned for a different request is stale and relearned
     /// (C155).
+    /// Was this split learned for the same request list, **and does it actually
+    /// stream every path**?
+    ///
+    /// The second half is not redundant: a path that was not present during the
+    /// measurement (the FDM did not know it yet: a property the aircraft creates
+    /// at run time, or one that only exists after the glue seeds it) never got an
+    /// entry, so it was in `requested` but in **no level** — asked for, never
+    /// streamed, `getprop` = `nil`, and the mechanism behind it stopped silently
+    /// (measured: 484 requested, 459 streamed, `controls/engines/engine/throttle`
+    /// among the missing, C169).
     pub fn covers(&self, paths: &[String]) -> bool {
         self.requested.len() == paths.len()
             && paths.iter().all(|path| self.requested.contains(path))
+            && paths.iter().all(|path| {
+                self.levels
+                    .iter()
+                    .any(|level| level.iter().any(|p| p == path))
+            })
     }
 
     pub fn to_json(&self) -> String {
@@ -303,6 +318,14 @@ impl RateTable {
         let mut levels: Vec<Vec<String>> = vec![Vec::new(); LEVELS_HZ.len()];
         for path in self.entries.keys() {
             levels[self.level_of(path)].push(path.clone());
+        }
+        // **Every** requested path has a level, even one we never saw: otherwise
+        // it is asked for and never streamed. Unknown goes to the fastest level
+        // (the same answer as `measured_level` for an unseen path).
+        for path in requested {
+            if !self.entries.contains_key(path) && !levels[0].contains(path) {
+                levels[0].push(path.clone());
+            }
         }
         for level in &mut levels {
             level.sort();
@@ -493,5 +516,45 @@ mod tests {
     fn missing_paths_stay_fast() {
         let table = RateTable::new(0.02);
         assert_eq!(table.level_of("never/seen"), 0);
+    }
+}
+
+#[cfg(test)]
+mod unstreamed_tests {
+    use super::*;
+
+    #[test]
+    fn a_requested_path_without_samples_still_gets_a_level() {
+        // Measured on the G91 (C169): 484 paths asked for, 459 in the levels —
+        // `controls/engines/engine/throttle` was in `requested` and in **no**
+        // level, so it was never streamed and the glue had nothing to copy.
+        let mut table = RateTable::new(1.0 / 256.0);
+        table.update("position/h-sl-ft", 1000.0, 0.01);
+        let requested = vec![
+            "position/h-sl-ft".to_string(),
+            "controls/engines/engine/throttle".to_string(),
+        ];
+        let classes = table.classes_with(&requested);
+        assert!(
+            classes
+                .level_of("controls/engines/engine/throttle")
+                .is_some(),
+            "un percorso richiesto deve avere un livello"
+        );
+        assert_eq!(classes.total(), 2);
+        // The fastest level, so nothing goes stale while it is unseen.
+        assert_eq!(
+            classes
+                .level_of("controls/engines/engine/throttle")
+                .unwrap()
+                .0,
+            0
+        );
+        // A cache that carries a path in `requested` but in no level is not
+        // covering the request: it has to be learned again.
+        let mut stale = classes.clone();
+        stale.levels[0].retain(|p| p != "controls/engines/engine/throttle");
+        assert!(!stale.covers(&requested), "richiesto ma non in un livello");
+        assert!(classes.covers(&requested));
     }
 }

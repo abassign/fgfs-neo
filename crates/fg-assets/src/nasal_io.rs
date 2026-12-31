@@ -1,22 +1,30 @@
 //! # Mechanism: `io.*`, FlightGear's file API for the aircraft's scripts
 //!
-//! `io.include` brings a Nasal file in, `io.read_properties` turns an XML file
-//! into a detached node tree (`props.Node`), `io.stat`/`is_directory`/`is_file`/
-//! `exists`/`subdirectories` are what the aircraft's **module loader**
-//! (`load_modules.nas`) asks before including anything, and `readfile`/`writefile`
-//! are the plain text pair. FG publishes `resolvepath`, `finddata`, `directory`
-//! as globals too, so they live here with the same semantics.
+//! `io.include` brings a Nasal file in, `io.load_nasal` runs one **as a module**,
+//! `io.read_properties` turns an XML file into a detached node tree
+//! (`props.Node`), `io.stat`/`is_directory`/`is_file`/`exists`/`subdirectories`
+//! are what the aircraft's **module loader** (`load_modules.nas`) asks before
+//! including anything, and `readfile`/`writefile` are the plain text pair. FG
+//! publishes `resolvepath`, `finddata`, `directory` as globals too, so they live
+//! here with the same semantics.
 //!
 //! Contract: a path is resolved the way FG does (`NasalRuntime::resolve` — the
-//! aircraft's folder, then FG's data roots); a missing file is an error or `nil`
-//! as FG has it, never a panic; `io.stat` returns FG's 12-field vector, `size` at
-//! 7 and the type string at 11 (`iolib.c`).
+//! aircraft's folder, then FG's data roots; **files and folders**, because
+//! `Module.setFilePath` asks `io.is_directory`), plus the files the embedded
+//! library provides (`VENDORED_INCLUDES`, e.g. `std.nas`'s); a missing file is an
+//! error or `nil` as FG has it, never a panic; `io.stat` returns FG's 12-field
+//! vector, `size` at 7 and the type string at 11 (`iolib.c`).
+//!
+//! `io.include` and `io.load_nasal` do **not** run the file themselves: the host
+//! only reads it, and the interpreter executes it inside the call
+//! (`fg-nasal/src/host_bridge.rs`) — that is FG's order (`fgdata/Nasal/io.nas`).
 //!
 //! FG reference: `src/Scripting/NasalSys.cxx` (`iolib`), `fgdata/Nasal/io.nas`.
 //!
-//! Verified by: `nasal_host_tests::io_include_and_included_files` and the G91's
-//! module loader, which needs `is_directory`/`subdirectories` before its first
-//! line (C164).
+//! Verified by: `nasal_host_tests::io_include_and_included_files`,
+//! `nasal_modules_tests::{io_load_nasal_runs_the_file_as_a_module,
+//! io_load_nasal_without_a_namespace_uses_the_file_name,
+//! io_load_nasal_of_a_missing_file_answers_zero}` and the G91's module loader (C164).
 //!
 //! Split out of `nasal_host.rs` for ADR 0004 §3: one file per mechanism.
 
@@ -36,6 +44,22 @@ impl FgNasalHost {
                 })
         };
         match name {
+            "io.load_nasal" => {
+                // `fgdata/Nasal/io.nas`: `load_nasal(file [, module])`, dove il
+                // namespace è il secondo argomento o il nome del file senza
+                // estensione. È la porta che apre il modulo dell'aereo
+                // (`modules.Module.load()` → `pilot_assistant.nas`, C164).
+                let path = sarg(0).ok_or("io.load_nasal(path [, module])")?;
+                let module = sarg(1).unwrap_or_else(|| default_namespace(&path));
+                if module.is_empty() {
+                    return Err(format!("io.load_nasal: namespace vuoto per {path}"));
+                }
+                Ok(Value::Num(if self.io_load_nasal(&path, &module) {
+                    1.0
+                } else {
+                    0.0
+                }))
+            }
             "io.include" => {
                 let path = sarg(0).ok_or("io.include(path)")?;
                 Ok(Value::Num(if self.io_include(&path) { 1.0 } else { 0.0 }))
@@ -180,6 +204,53 @@ impl FgNasalHost {
             other => Err(format!("call_io: {other} non è di questo meccanismo")),
         }
     }
+}
+
+impl FgNasalHost {
+    /// `io.load_nasal(path, module)`: esegue il file **come modulo**, cioè i
+    /// suoi `var` diventano i membri di `globals.<module>`
+    /// (`FGNasalSys::loadModule`; `fgdata/Nasal/io.nas`). È così che
+    /// `modules.Module.load()` compila `Nasal/autopilot/pilot_assistant.nas`
+    /// su richiesta, cioè l'assistente di volo del G91 (C164).
+    ///
+    /// Il file si legge qui, ma ad eseguirlo è l'**interprete** (l'host non
+    /// rientra in se stesso): questa funzione accoda e risponde `true` se il
+    /// file si legge. Il valore di ritorno che vede il Nasal
+    /// (`!size(err)` in FG) lo decide l'interprete dopo l'esecuzione, in
+    /// `Interp::call_app`.
+    pub(super) fn io_load_nasal(&mut self, path: &str, module: &str) -> bool {
+        let Some(file) = self.resolve(path) else {
+            log::warn!("Nasal: io.load_nasal: file non trovato: {path}");
+            return false;
+        };
+        match std::fs::read_to_string(&file) {
+            Ok(src) => {
+                let label = file.display().to_string();
+                self.scripts.push(fg_nasal::interp::PendingScript::Module {
+                    name: label,
+                    src,
+                    namespace: module.to_string(),
+                });
+                true
+            }
+            Err(e) => {
+                log::warn!("Nasal: io.load_nasal {}: {e}", file.display());
+                false
+            }
+        }
+    }
+}
+
+/// Il namespace che `io.load_nasal` prende quando non gliene si dà uno:
+/// `split(".", split("/", file)[-1])[0]` in `fgdata/Nasal/io.nas`.
+fn default_namespace(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Does `name` belong to this mechanism? The caller asks before calling, so the

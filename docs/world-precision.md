@@ -161,6 +161,8 @@ tie-break for *exactly* coplanar meshes, with `eps = 1e-7`: effectively inert.)
 ```bash
 # movement sensitivity: must stay < 0.05% (currently 0.005%)
 ./scripts/precision-check.sh
+# temporal class, moving camera: must stay < 1.5% (currently 0.754%, §9)
+./scripts/taa-motion-check.sh
 ```
 
 The script redoes the two renders (heading 80.000 / 80.001), counts the changed
@@ -174,3 +176,118 @@ immediately instead of being noticed by eye while moving the window.
 - Part isolation tool: `docs/debug-parts.md`.
 - Images: `assets/debug/parts/floating-origin-prima-dopo.png`,
   `pannello-*`, `sonda-id-*`.
+
+## 9. The second cause of the same symptom: TAA without reprojection
+
+Section 2 explains the "noise that moves with the camera" as `f32` precision, and
+section 7 keeps it fixed. There is a **second** defect with the same visible
+symptom — the engraved panel layers *blending into each other* — that a still
+render can never show: it only exists while the camera moves (taxiing).
+
+### 9.1 Measured facts (not hypotheses)
+
+The G91 cockpit (`Models/Parts/Cockpit/cockpit.ac`) has no textures: the
+engraving is real geometry, in objects paired by name. Distance of the
+engraving surface from the plane of its base panel:
+
+| base | engraving | vertices | separation |
+|---|---|---|---|
+| `black 1 (Meshed)` | `black 1 text (Meshed)` | 50 / 2585 | **0.583 mm** |
+| `black 2 (Meshed)` | `black 2 text (Meshed)` | 64 / 925 | 0.546 mm |
+| `red (Meshed)` | `red text (Meshed)` | 62 / 6103 | 0.551 mm |
+| `lateral_left/right (Meshed)` | `… text (Meshed)` | 566/218, 6812/3622 | 2.550 mm |
+
+So the critical separation is ~0.55 mm (not 0.2 mm), and the depth/precision
+class is ruled out by measurement in the taxiing range:
+
+| distance from the shift origin | `f32` step | margin over 0.55 mm |
+|---|---|---|
+| 500 m | 0.031 mm | 18× |
+| 1 km | 0.122 mm | 4.5× |
+| 5 km | 0.488 mm | 1.1× (C97 returns) |
+
+`./scripts/precision-check.sh` on the current build: **5 pixels (0.001%)**.
+Shadows are inert on that view (`--no-shadows` pixel-identical), so the depth
+side of the pipeline is fine.
+
+### 9.2 The cause: the history is stale, and variance clipping cannot see it
+
+`shaders/taa.wgsl` samples the history at the **same UV**: there are no motion
+vectors and no reprojection. While the camera moves, the history holds the
+previous pose, and the letter geometry sits sub-pixel from its own ghost. The
+variance clamp is no defence: the 3×3 window of the current frame *contains both
+layers* (panel and engraving), so the stale history passes the clamp and is
+averaged in. The result is exactly the reported "mixing".
+
+### 9.3 How it was measured: `--move-per-frame`
+
+A still render cannot reproduce it, so `fgviewer` grew a bench hook:
+
+```bash
+# sharp ground truth (frames=1: no history, jitter zero)
+fgviewer … --frames 1                                  --out /tmp/sharp.png
+# same final pose, but reached while moving: TAA active on a stale history
+fgviewer … --frames 13 --move-per-frame 0.02,0,0       --out /tmp/moving.png
+```
+
+The step is relative to the **end** of the run, so both shots land on the same
+pose and the difference isolates the history. 0.02 m/frame at 60 fps is a
+1.2 m/s crawl. Cockpit view, LOWI, G91, 1200×800, pixels differing by >20 levels
+against the sharp shot:
+
+| configuration | ghost: moving vs sharp | jitter: 13 vs 14 frames, same pose |
+|---|---|---|
+| still, 13 frames (converged AA) | 0.628% (mean 0.55, p99 12) | — |
+| **no gate** | **4.159%** (mean 3.88, p99 43) | 0.000% |
+| moving, 25 frames, no gate | 4.155% (mean 3.90, p99 44) | — |
+| history gate only | 0.754% (mean 0.71, p99 11) | **1.456%** |
+| gate **and** jitter gated | **0.000%** | **0.000%** |
+
+The second column is the trap this defect hides: with the history dropped, the
+sub-pixel jitter is no longer averaged by anything, so every frame is offset by a
+random ±0.5 px — the engraving *shimmers* while the camera moves, which reads as
+"the same mixing" to the eye. Measured as the difference between two runs that
+end on the **same** pose and differ only in how many frames they took to get
+there (13 vs 14): 1.456% of the pixels before, 0.000% after gating the jitter.
+
+### 9.4 The fix: `TAA_MOTION_GATE_PX`
+
+The whole pass now lives in `crates/fg-render/src/taa.rs` (pipeline, bind group,
+jitter sequence and `MotionGate`; `lib.rs` went 2819 → 2791). `MotionGate` keeps
+the previous *un-jittered* `view_proj`, projects the points 1 m / 10 m / 100 m
+along the view axis with both and takes the largest screen-space displacement in
+pixels. Above `TAA_MOTION_GATE_PX` (**1 px**) the blend weight becomes 1.0 (current
+frame only) **and the jitter is switched off**: a jitter with nothing to average
+it is pure shimmer. Below the threshold, `TAA_BLEND` and the jitter as before.
+Aliasing is invisible in motion (the geometry is still 4x MSAA), ghosting and
+shimmer are not; when the camera stops the accumulation resumes and converges.
+
+The bench hook is `crates/fgviewer/src/bench.rs` (`--move-per-frame`), so the
+measurement above is reproducible without the window.
+
+Regression test: `./scripts/taa-motion-check.sh` (ghost < 1.5%, jitter < 0.2%,
+both now 0.000%: in motion the render is pixel-identical to a sharp shot).
+
+### 9.5 What this does not fix yet
+
+- **Moving parts with a still camera** (needles, rotors, spinning drums) still
+  pass through an unreprojected history; if it shows, the gate has to look at
+  animated poses, not only at the camera.
+- **Proper reprojection** (depth + previous `view_proj` → history UV) is the
+  real answer and would keep the AA while moving. It needs the depth buffer
+  sampled in the TAA pass and a UV clamp; not done, because the gate already
+  removes the visible defect at a fraction of the cost.
+- **~~The live shift is frozen at the first pose~~ — fixed (C171b).** It used to
+  be `scene.shift.get_or_insert_with(...)`; the maintainer reported exactly what
+  the table above predicts: *"in flight the aircraft vibrates more and more as it
+  gets further from take-off, as if the calculations kept take-off as the
+  reference"*. They did: at 10 km the `f32` step is 0.98 mm, i.e. worse than the
+  0.55 mm panel layers, so the model was re-quantised every frame.
+  **The shift now follows the pose on every rendered frame**
+  (`crates/fgviewer/src/origin.rs`, `follow()`), with no threshold: a threshold of
+  512 m is invisible at taxi speed but a **visible jump every ~2 s at 250 m/s**,
+  which is exactly the "it seems to recalculate every 1.5-2 s" the maintainer
+  reported after the first attempt. Following keeps the largest drawn coordinate
+  at the model's own few metres (an `f32` step of microns, 580x under the panels)
+  and never jumps, because `aircraft_model`, `view.center`, the draw groups and
+  the ground probe are all rebuilt from `shift` in that same frame.

@@ -1,0 +1,13 @@
+[package]
+name = "fg-navdata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+log.workspace = true
+# `Airports/apt.dat.gz`, `Navaids/*.dat.gz` are gzip; FG accepts plain `.dat`
+# too (magic-byte sniff).
+flate2 = "1"

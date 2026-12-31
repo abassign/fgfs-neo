@@ -1,0 +1,66 @@
+# fgfs-neo — local stack (renderer + launcher web, optional AI service).
+#
+#   docker compose up -d --build      # launcher on http://localhost:8040/
+#   docker compose --profile tools run --rm bootstrap   # download data + AI model
+#   docker compose down
+#
+# The host folder ./data holds fgdata, scenery, aircraft and the AI-agnostic
+# caches: deleting the containers never downloads them again.
+name: fgfs-neo
+
+services:
+  fgfs-neo:
+    build: .
+    image: fgfs-neo:local
+    container_name: fgfs-neo
+    ports:
+      - "${FGFS_NEO_PORT:-8040}:8040"
+    volumes:
+      - ./data:/data
+    environment:
+      AI_URL: http://ai:11434
+      AI_MODEL: ${AI_MODEL:-}
+    depends_on:
+      - ai
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8040/api/state"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # One-shot data downloader (fgdata, LOWI scenery, the AI model). Run it with:
+  #   docker compose --profile tools run --rm bootstrap
+  bootstrap:
+    profiles: ["tools"]
+    image: fgfs-neo:local
+    build: .
+    command: ["bootstrap"]
+    volumes:
+      - ./data:/data
+    environment:
+      AI_URL: http://ai:11434
+      AI_MODEL: ${AI_MODEL:-}
+      TERRASYNC_BUCKETS: ${TERRASYNC_BUCKETS:-Terrain/e010n40/e011n47}
+      AIRCRAFT_REPOS: ${AIRCRAFT_REPOS-https://github.com/c172p-team/c172p.git}
+    depends_on:
+      - ai
+
+  # Local AI service (Ollama). The service is always present but **no model is
+  # downloaded by default**: the stack starts fast and Ollama stays unused until
+  # a model is requested. Future use: automatic flight control (autopilot, route
+  # planning). Pull a model on request with `AI_MODEL=qwen3-vl:4b` (compact
+  # vision model, ~3.3 GB, recommended; needs a GPU with >= 8 GB VRAM, see
+  # docker-compose.gpu.yml) or `docker compose exec ai ollama pull <model>`.
+  ai:
+    image: ollama/ollama:latest
+    container_name: fgfs-neo-ai
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
+    restart: unless-stopped
+
+volumes:
+  ollama:

@@ -39,10 +39,14 @@ enum Format {
     Rgba8,
 }
 
-/// Image dimensions without decoding the pixels (34 == "DDS ").
+/// Image dimensions without decoding the pixels (34 == "DDS "). Reads only
+/// the 128-byte header: the orthophotos are 64 MB files and `upload()` asks
+/// this once per mesh (185 meshes × 9 tiles = gigabytes otherwise).
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
-    let bytes = std::fs::read(path).ok()?;
-    parse_header(&bytes).ok().map(|h| (h.width, h.height))
+    use std::io::Read;
+    let mut head = [0u8; HEADER_LEN];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    parse_header(&head).ok().map(|h| (h.width, h.height))
 }
 
 /// Read a DDS file and decode the first mip level of the first surface.
@@ -101,6 +105,67 @@ pub fn decode(bytes: &[u8]) -> anyhow::Result<DdsImage> {
         height: header.height,
         rgba,
     })
+}
+
+/// Block-compressed format (what orthophotos are stored as).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockFormat {
+    Bc1,
+    Bc2,
+    Bc3,
+}
+
+impl BlockFormat {
+    pub fn block_bytes(self) -> usize {
+        match self {
+            BlockFormat::Bc1 => 8,
+            _ => 16,
+        }
+    }
+}
+
+/// The first mip level of a block-compressed DDS, left compressed: an
+/// orthophoto is 16384×8192 DXT1 (67 MB on disk, 512 MB decoded). Only
+/// `wgpu::TextureFormat::Bc*` needs this path; small textures (liveries) keep
+/// the decoded + CPU-mip route.
+#[derive(Debug)]
+pub struct RawBlocks {
+    pub width: u32,
+    pub height: u32,
+    pub format: BlockFormat,
+    pub bytes: Vec<u8>,
+}
+
+/// Read the first mip level of a block-compressed DDS, `Ok(None)` for formats
+/// without a block layout (RGBA8) or cubemaps.
+pub fn read_blocks(path: &Path) -> anyhow::Result<Option<RawBlocks>> {
+    let bytes = std::fs::read(path).with_context(|| format!("lettura DDS: {}", path.display()))?;
+    let header = parse_header(&bytes).with_context(|| format!("header DDS: {}", path.display()))?;
+    let format = match header.format {
+        Format::Bc1 => BlockFormat::Bc1,
+        Format::Bc2 => BlockFormat::Bc2,
+        Format::Bc3 => BlockFormat::Bc3,
+        Format::Rgba8 => return Ok(None),
+    };
+    let bx = header.width.div_ceil(4) as usize;
+    let by = header.height.div_ceil(4) as usize;
+    let block = format.block_bytes();
+    let needed = bx * by * block;
+    let data = &bytes[HEADER_LEN..];
+    if data.len() < needed {
+        bail!(
+            "DDS troncato: {} byte, servono {needed} per {}x{}",
+            data.len(),
+            header.width,
+            header.height
+        );
+    }
+    Ok(Some(RawBlocks {
+        width: header.width,
+        height: header.height,
+        format,
+        bytes: data[..needed].to_vec(),
+    }))
 }
 
 struct Header {
@@ -275,6 +340,149 @@ fn decode_bc3(src: &[u8], texel: &mut [[u8; 4]; 16]) {
     }
 }
 
+/// Ground size of one compressed block in pixels.
+const BLOCK_PX: u32 = 4;
+
+/// Box-filtered BC1 mip chain, generated **in the compressed domain**: each
+/// step decodes the 2×2 source blocks (8×8 pixels), averages every 2×2 pixels
+/// (one output texel), re-encodes the 4×4 block as BC1. Stops at the last
+/// level whose dimensions are still a multiple of 4 (8×4 for a 16384×8192
+/// orthophoto): wgpu requires block-aligned mip levels.
+///
+/// Why: a single-level 16384×8192 orthophoto minified over 10 km aliases into
+/// shimmering noise (the "dirty green" and the distance detail problems); the
+/// CPU mips of `texture.rs` would need the 512 MB RGBA decode this path exists
+/// to avoid.
+pub fn bc1_mip_chain(width: u32, height: u32, level0: &[u8]) -> Vec<Vec<u8>> {
+    let mut levels = vec![level0.to_vec()];
+    let (mut w, mut h) = (width, height);
+    while w % 2 == 0 && h % 2 == 0 && w / 2 >= BLOCK_PX && h / 2 >= BLOCK_PX {
+        let (nw, nh) = (w / 2, h / 2);
+        let (sbx, sby) = (w.div_ceil(BLOCK_PX), h.div_ceil(BLOCK_PX));
+        let (obx, oby) = (nw.div_ceil(BLOCK_PX), nh.div_ceil(BLOCK_PX));
+        let mut out = vec![0u8; (obx * oby * 8) as usize];
+        let src = levels.last().expect("almeno un livello");
+        for oy in 0..oby {
+            for ox in 0..obx {
+                // Decode the 2×2 source blocks once (8×8 pixels), then box-
+                // average each 2×2 to an output texel. Calling the block decoder
+                // per output texel was 16× redundant.
+                let mut src_px = [[0u8; 4]; 64];
+                for sy in 0..2u32 {
+                    for sx in 0..2u32 {
+                        let bx = (ox * 2 + sx).min(sbx - 1);
+                        let by = (oy * 2 + sy).min(sby - 1);
+                        let off = ((by * sbx + bx) * 8) as usize;
+                        let mut texels = [[0u8; 4]; 16];
+                        decode_bc1_color(&src[off..off + 8], &mut texels, false);
+                        for ty in 0..4u32 {
+                            for tx in 0..4u32 {
+                                let px = ((sy * 4 + ty) * 8 + sx * 4 + tx) as usize;
+                                src_px[px] = texels[(ty * 4 + tx) as usize];
+                            }
+                        }
+                    }
+                }
+                let mut px = [[0u8; 4]; 16];
+                for ty in 0..4u32 {
+                    for tx in 0..4u32 {
+                        let mut acc = [0u32; 3];
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let p = src_px[((ty * 2 + dy) * 8 + tx * 2 + dx) as usize];
+                                acc[0] += u32::from(p[0]);
+                                acc[1] += u32::from(p[1]);
+                                acc[2] += u32::from(p[2]);
+                            }
+                        }
+                        px[(ty * 4 + tx) as usize] = [
+                            (acc[0] / 4) as u8,
+                            (acc[1] / 4) as u8,
+                            (acc[2] / 4) as u8,
+                            255,
+                        ];
+                    }
+                }
+                let k = ((oy * obx + ox) * 8) as usize;
+                out[k..k + 8].copy_from_slice(&encode_bc1(&px));
+            }
+        }
+        levels.push(out);
+        w = nw;
+        h = nh;
+    }
+    levels
+}
+
+fn to565(c: [u8; 3]) -> u16 {
+    let r = (u16::from(c[0]) * 31 + 127) / 255;
+    let g = (u16::from(c[1]) * 63 + 127) / 255;
+    let b = (u16::from(c[2]) * 31 + 127) / 255;
+    (r << 11) | (g << 5) | b
+}
+
+fn from565(c: u16) -> [u8; 3] {
+    rgb565(c)
+}
+
+/// Encode 16 RGBA pixels as a 4-colour BC1 block.
+fn encode_bc1(pixels: &[[u8; 4]; 16]) -> [u8; 8] {
+    // Endpoints: the darkest and brightest pixels by luminance.
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    let mut lo_l = u32::MAX;
+    let mut hi_l = 0u32;
+    for (i, p) in pixels.iter().enumerate() {
+        let l = 299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2]);
+        if l < lo_l {
+            lo_l = l;
+            lo = i;
+        }
+        if l > hi_l {
+            hi_l = l;
+            hi = i;
+        }
+    }
+    let mut c0 = to565([pixels[hi][0], pixels[hi][1], pixels[hi][2]]);
+    let mut c1 = to565([pixels[lo][0], pixels[lo][1], pixels[lo][2]]);
+    if c0 < c1 {
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    // c0 > c1 selects the 4-colour mode (no 1-bit alpha); nudge if equal.
+    if c0 == c1 {
+        if c0 > 0 {
+            c1 -= 1;
+        } else {
+            c0 = 1;
+        }
+    }
+    let (a, b) = (from565(c0), from565(c1));
+    let pal = [a, b, mix(a, b, 2, 1), mix(a, b, 1, 2)];
+    let mut idx: u32 = 0;
+    for (i, p) in pixels.iter().enumerate() {
+        let mut best = 0usize;
+        let mut best_d = u32::MAX;
+        for (k, q) in pal.iter().enumerate() {
+            let d = {
+                let dr = i32::from(p[0]) - i32::from(q[0]);
+                let dg = i32::from(p[1]) - i32::from(q[1]);
+                let db = i32::from(p[2]) - i32::from(q[2]);
+                (dr * dr + dg * dg + db * db) as u32
+            };
+            if d < best_d {
+                best_d = d;
+                best = k;
+            }
+        }
+        idx |= (best as u32) << (2 * i);
+    }
+    let mut out = [0u8; 8];
+    out[0..2].copy_from_slice(&c0.to_le_bytes());
+    out[2..4].copy_from_slice(&c1.to_le_bytes());
+    out[4..8].copy_from_slice(&idx.to_le_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +562,25 @@ mod tests {
     fn truncated_data_is_rejected() {
         let file = header(b"DXT1", 4, 4); // no block payload
         assert!(decode(&file).is_err());
+    }
+
+    #[test]
+    fn the_bc1_mip_chain_halves_and_keeps_the_mean_colour() {
+        // 16×16 solid red: 16 blocks, then 4×4 blocks (8×8), then 4×4 (4×4).
+        // The chain stops before 2×2 (sub-block mip).
+        let mut block = [0u8; 8];
+        block[0..2].copy_from_slice(&0xf800u16.to_le_bytes()); // red 565
+        block[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
+        let level0: Vec<u8> = block.iter().copied().cycle().take(16 * 8).collect();
+        let levels = bc1_mip_chain(16, 16, &level0);
+        assert_eq!(levels.len(), 3);
+        assert_eq!(levels[0].len(), 16 * 8);
+        assert_eq!(levels[1].len(), 4 * 8);
+        assert_eq!(levels[2].len(), 8);
+        let mut texel = [[0u8; 4]; 16];
+        decode_bc1_color(&levels[2], &mut texel, false);
+        for t in texel {
+            assert!(t[0] > 240 && t[1] < 20 && t[2] < 20, "colore {t:?}");
+        }
     }
 }

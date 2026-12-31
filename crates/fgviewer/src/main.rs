@@ -3,7 +3,7 @@
 //! F0: load an AC3D/OBJ scene, render it offscreen with wgpu, write a PNG.
 //! F1 start: terrain tile + aircraft XML placed at a geodetic position.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, bail};
@@ -11,18 +11,47 @@ use clap::Parser;
 use fg_render::{Camera, Renderer};
 use fg_scene::MeshPose;
 use fg_scene::Scene;
-use fg_scene::props::{PropMap, PropValue, get_number, get_text};
+use fg_scene::props::{PropMap, get_text};
 use glam::{Mat4, Vec3};
 
+use geod_args::{parse_at6, parse_geod};
+use livery_tree::{cache_dir, canvas_layers, livery_catalogs};
+use prop_args::{default_aircraft_root, parse_prop_value};
+use sun::sun_light_dir;
+
+mod airport_lights;
 mod api;
+mod bench;
+mod canvas_live;
+mod clock;
+mod control;
+mod debug_lights;
 mod declarations;
+mod ephemeris;
 mod fdm_paths;
+mod geod_args;
+mod grounding;
+mod hud;
 mod instruments;
 mod interact;
+mod keymap;
+mod livery_live;
+mod livery_tree;
+mod origin;
+mod osm_live;
 mod pick;
 mod probe;
+mod prop_args;
 mod scene_light;
+mod screenshot;
+mod sun;
+mod ufo;
+mod view_camera;
+mod view_offset;
+mod visible;
+mod weather;
 mod window;
+mod world;
 
 #[derive(Parser, Debug)]
 #[command(name = "fgviewer", about = "FG renderer 2026 — F0/F1 spike")]
@@ -30,6 +59,12 @@ struct Args {
     /// AC3D model to load (single file, e.g. the G91 tail).
     #[arg(long, value_name = "FILE")]
     ac: Option<PathBuf>,
+
+    /// Built-in UFO pointer (C222): a free 3D cursor that flies like
+    /// FlightGear's UFO FDM and never goes below the terrain. Needs no
+    /// aircraft files and no JSBSim.
+    #[arg(long)]
+    ufo: bool,
 
     /// FlightGear aircraft model XML (loads its <model><path> tree).
     #[arg(long, value_name = "XML")]
@@ -47,6 +82,25 @@ struct Args {
     /// are placed relative to it.
     #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
     obj: Vec<PathBuf>,
+
+    /// FlightGear scenery directory (contains `Terrain/` and/or the satellite
+    /// `Orthophotos/`, e.g. `~/.fgfs/TerraSync` and `~/fgfs-scenery/photoscenery`):
+    /// load the tiles around the start position natively (STG + BTG) instead of
+    /// one pre-decoded `--obj` tile, and follow the aircraft across bucket
+    /// borders. Repeat to chain roots (earlier wins). Without `--scenery` and
+    /// `--obj`, the roots are auto-detected when a start position is known.
+    #[arg(long, value_name = "DIR", action = clap::ArgAction::Append)]
+    scenery: Vec<PathBuf>,
+
+    /// Radius in scenery buckets around the aircraft for `--scenery`
+    /// (1 = the 3×3 block).
+    #[arg(long, default_value_t = 1)]
+    scenery_radius: u8,
+
+    /// Do not overlay the satellite orthophotos (`Orthophotos/<bucket>.dds`)
+    /// of the scenery roots: terrain materials only.
+    #[arg(long)]
+    no_photoscenery: bool,
 
     /// FG data root, to resolve terrain materials/textures (default: `FG_ROOT`,
     /// then the FlightGear install next to the checkout).
@@ -86,9 +140,25 @@ struct Args {
     #[arg(long)]
     jsbsim_required: bool,
 
+    /// FlightGear flight plan (`<flightplan>` XML, version 2): loaded into the
+    /// route manager and published under `/autopilot/route-manager/*` — FG's
+    /// own `--flight-plan`.
+    #[arg(long, value_name = "FILE")]
+    flight_plan: Option<PathBuf>,
+
+    /// Activate the loaded route at its first leg (what the route-manager
+    /// dialog's *Activate* button does), for the headless bench.
+    #[arg(long)]
+    activate_route: bool,
+
     /// Vista dell'aereo da usare (`/sim/view[n]`), come CTRL-V in FG.
     #[arg(long, value_name = "N")]
     view: Option<i32>,
+
+    /// Viste abilitate allo scorrimento con `V` (CSV, `""` = nessuna): profilo
+    /// della tab View del launcher; assente = tutte.
+    #[arg(long, value_name = "N,N,…")]
+    views_enabled: Option<String>,
 
     /// Headless FDM check: run the physics for SECONDS, log the state, exit.
     #[arg(long, value_name = "SECONDS")]
@@ -144,6 +214,11 @@ struct Args {
     /// Property overrides for animations: path=value (repeatable).
     #[arg(long, value_name = "PATH=VALUE")]
     prop: Vec<String>,
+
+    /// FlightGear's 2D HUD (`/sim/hud/visibility[1]`, `--enable-hud`): the items
+    /// of `$FG_ROOT/Huds/…` (`/sim/hud/path`, default `Huds/default.xml`).
+    #[arg(long)]
+    enable_hud: bool,
 
     /// Aircraft `-set.xml` (default: cercato nella radice dell'aereo).
     #[arg(long, value_name = "FILE")]
@@ -344,6 +419,14 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     frames: u32,
 
+    /// Bench hook: move the camera by this much (metres, shifted frame) per
+    /// accumulated frame, ending on the requested pose. Reproduces what the
+    /// live window sees **while moving** (taxiing), where a still render is
+    /// sharp: `--frames 13 --move-per-frame 0,0.02,0` is a 1.2 m/s crawl at
+    /// 60 fps seen by TAA. See `docs/world-precision.md` §9.
+    #[arg(long, value_name = "DX,DY,DZ", value_delimiter = ',')]
+    move_per_frame: Vec<f32>,
+
     /// Target refresh rate of the httpd polling (used only with `--live http`).
     #[arg(long, default_value_t = 10)]
     poll_hz: u32,
@@ -360,58 +443,9 @@ fn main() -> anyhow::Result<()> {
 
     let t0 = Instant::now();
 
-    // 1. terrain first: it carries the ECEF origin used for placement.
     // The data tree is not part of this repository: resolved at run time
     // (`FG_ROOT`, then the install prefixes next to the checkout).
     let fgdata = args.fgdata.clone().or_else(fg_sim::paths::fgdata);
-    // The tile origin decides which FG material region applies; peek at it
-    // before loading the material library.
-    let tile_origin = args
-        .obj
-        .first()
-        .and_then(|p| fg_assets::obj::origin_of_file(p));
-    let materials = match &fgdata {
-        Some(dir) => {
-            // Same region FG would pick for this position (materials differ
-            // by continent: grass, rock, ...).
-            let load = if let Some([x, y, z]) = tile_origin {
-                let (lat, lon, _) = fg_scene::geo::ecef_to_geod(x, y, z);
-                log::info!("materiali: regione a lat={lat:.3} lon={lon:.3}");
-                fg_assets::materials::MaterialLibrary::load_at(dir, lat, lon)
-            } else {
-                fg_assets::materials::MaterialLibrary::load(dir)
-            };
-            match load {
-                Ok(lib) => Some(lib),
-                Err(e) => {
-                    log::warn!("materiali non caricati ({}): {e}", dir.display());
-                    None
-                }
-            }
-        }
-        None => {
-            log::warn!("FG data non trovata: il terreno resta a colori piatti (usa --fgdata)");
-            None
-        }
-    };
-    let mut terrain_scene = Scene::new();
-    let mut origin = None;
-    if !args.obj.is_empty() {
-        // One tile for a runway shot, a 3x3 block for a valley: they are placed
-        // in the first tile's frame by their own `# gbs` origins (`load_tiles`).
-        terrain_scene = fg_assets::load_tiles(&args.obj, materials.as_ref())
-            .with_context(|| format!("caricamento di {} tile", args.obj.len()))?;
-        origin = terrain_scene.origin_ecef;
-        if args.obj.len() > 1 {
-            log::info!(
-                "terreno: {} tile composti, {} mesh, {} triangoli (riferimento: {})",
-                args.obj.len(),
-                terrain_scene.meshes.len(),
-                terrain_scene.triangle_count(),
-                args.obj[0].display()
-            );
-        }
-    }
 
     // F2: one property-tree snapshot from FG (state + animations).
     let mut props = PropMap::new();
@@ -484,6 +518,14 @@ fn main() -> anyhow::Result<()> {
     let declared = decl.values.clone();
     let engine_count = decl.engines;
 
+    // The navigation database (FG's `Airports/apt.dat.gz` + `Navaids/*`): the
+    // aircraft's scripts ask `airportinfo()`, and the **route manager** resolves
+    // a plan's identifiers in it, so it is started once, here, and handed to
+    // both (C169/A18).
+    let nav_store = fgdata
+        .as_ref()
+        .map(|fgdata| fg_assets::navdata::Store::start(fgdata));
+
     // F2/F3: la "regia" dell'aereo. Senza FG collegato le proprietà iniziali
     // arrivano dal `-set.xml` e dagli script Nasal dell'aereo (come FG al
     // caricamento): livree, parti mostrate/nascoste, strumenti, carichi.
@@ -551,8 +593,29 @@ fn main() -> anyhow::Result<()> {
                         "/sim/fg-root",
                         fg_props::PropValue::String(fg_root.as_str().into()),
                     );
+                    // Engine identity: aircraft data can detect the new
+                    // renderer (the G91 uses it to inhibit its old non-HDR
+                    // "ambient gray" correction lights, C184).
+                    publish_engine_id(tree);
                 });
                 log::debug!("FG state prima degli script: {} proprietà", parked.len());
+                // The navigation database (FG's `Airports/apt.dat.gz`): the
+                // aircraft's own scripts ask `airportinfo()` and read
+                // `/sim/airport/closest-airport-id` — without it the G91's
+                // take-off procedure stops at "Search airport" (C169).
+                if let (Some(fgdata), Some(store)) = (&fgdata, nav_store.clone()) {
+                    rt.attach_navdata(store);
+                    let hint = fg_assets::navdata::apt_dat_path(fgdata);
+                    log::info!(
+                        "navdata: {}",
+                        hint.as_ref()
+                            .map(|p| format!("carico in background da {}", p.display()))
+                            .unwrap_or_else(|| format!(
+                                "nessun apt.dat in {} (airportinfo risponderà nil)",
+                                fgdata.display()
+                            ))
+                    );
+                }
                 if !args.no_nasal {
                     // 0. moduli Nasal core di fgdata (props, globals, std, io,
                     //    modules, …): sono script veri, li esegue questo
@@ -616,6 +679,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(rt) = nasal.as_mut() {
         props_tree = rt.tree_clone();
     }
+    publish_engine_id(&mut props_tree);
     if let Some(file) = &args.props_file {
         match std::fs::read_to_string(file) {
             Ok(text) => match props_tree.load_xml(&text, "/") {
@@ -634,6 +698,9 @@ fn main() -> anyhow::Result<()> {
     if args.fg.is_none() && args.jsbsim.is_none() {
         seed_parked_state(&mut props_tree);
     }
+    if args.ufo {
+        crate::ufo::defaults(&mut props_tree);
+    }
     // Gli override `--prop` sono l'ultima parola: si controlla che siano
     // davvero nell'albero che leggono le animazioni (un path sbagliato qui
     // sembra "l'animazione non funziona").
@@ -647,6 +714,11 @@ fn main() -> anyhow::Result<()> {
             );
         }
     }
+    // FlightGear's HUD (`/sim/hud/*`): the switch and the file are properties, as
+    // in FG (`--enable-hud` is FG's own option, and a `--prop` still wins).
+    hud::defaults(&mut props_tree, args.enable_hud);
+    let hud = hud::Runtime::new(fgdata.clone());
+
     // Standalone (senza FG) la livrea scelta in `/sim/<aereo>/liveries/active/id`
     // non arriva mai in `active/*`: lo fa il listener di `set_livery.nas`, che
     // scatta solo quando l'id *cambia*, cosa che in FG succede scegliendo la
@@ -692,6 +764,44 @@ fn main() -> anyhow::Result<()> {
         log::info!("submodels: {} definizioni", submodels.defs.len());
     }
 
+    // --- the route manager: `/autopilot/route-manager/*` (A18, R5) --------
+    // FG always has one (a default plan, `FGRouteMgr::postinit`); with
+    // `--flight-plan` the file is read with `FlightPlan::load` and its legs
+    // published, which is what the route-manager dialog and the aircraft's
+    // GPS/autopilot read. The plan is *not* activated unless asked: in FG that is
+    // the dialog's button (or a Nasal command), and a route that is already
+    // current would sequence itself on the first frame.
+    // FG always has one (a default plan, `FGRouteMgr::postinit`); with
+    // `--flight-plan` the file is read with `FlightPlan::load` and its legs
+    // published, which is what the route-manager dialog and the aircraft's
+    // GPS/autopilot read. The plan is *not* activated unless asked: in FG
+    // that is the dialog's button (or a Nasal command), and a route that is
+    // already current would sequence itself on the first frame.
+    let mut route = Some(route_manager(
+        args.flight_plan.as_deref(),
+        args.activate_route,
+        nav_store.clone(),
+        &props_tree,
+    ));
+    // Published at start-up, exactly as FG's route manager mirrors its plan in
+    // `postinit`; the window then keeps it current on every edit (`pump_route`).
+    if let Some(route) = route.as_mut() {
+        route.publish_route(&mut props_tree);
+    }
+    if let Some(plan) = route.as_ref().and_then(|r| r.plan()) {
+        log::info!(
+            "route-manager: {} leghe, {:.1} nm, {} proprietà del piano{}",
+            plan.num_legs(),
+            plan.total_distance_nm(),
+            plan.legs().len(),
+            if route.as_ref().is_some_and(|r| r.is_active()) {
+                ", attivo"
+            } else {
+                ""
+            }
+        );
+    }
+
     if let Some(file) = &args.save_props {
         let text = fg_assets::nasal_host::write_properties(&props_tree, props_tree.root());
         match std::fs::write(file, text) {
@@ -726,6 +836,10 @@ fn main() -> anyhow::Result<()> {
     let mut live: Option<fg_assets::live::LiveModel> = None;
     let mut ac_scene: Option<Scene> = None;
     let mut have_model = false;
+    if args.ufo && args.aircraft.is_none() {
+        ac_scene = Some(Scene::new());
+        have_model = true;
+    }
     if let Some(xml) = &args.aircraft {
         let root = args
             .aircraft_root
@@ -848,6 +962,25 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(l) = live.as_ref() {
         let lights = l.lights(&props_tree);
+        if std::env::var_os("FG_LOG_LIGHTS").is_some() {
+            for (light, i) in lights.iter() {
+                log::info!(
+                    "luce {:?} «{}» int {i:.3} pos ({:.2},{:.2},{:.2}) rgb ({:.2},{:.2},{:.2}) att ({:.2},{:.2},{:.3}) driver {:?}",
+                    light.kind,
+                    light.name,
+                    light.position[0],
+                    light.position[1],
+                    light.position[2],
+                    light.diffuse[0],
+                    light.diffuse[1],
+                    light.diffuse[2],
+                    light.attenuation[0],
+                    light.attenuation[1],
+                    light.attenuation[2],
+                    light.property_paths()
+                );
+            }
+        }
         let on = lights.iter().filter(|(_, i)| *i > 0.01).count();
         log::info!(
             "luci procedurali: {} dichiarate, {} accese ({} spot, {} point){}",
@@ -874,7 +1007,11 @@ fn main() -> anyhow::Result<()> {
     // Viste FG (`/sim/view[n]` dall'XML dell'aereo, C80): la vista scelta viene
     // scritta in `/sim/current-view/*` **prima** di valutare le animazioni, così
     // i gate su `internal` (parti esterne, luci di cabina) si comportano come FG.
-    let views = fg_assets::views::parse(&props_tree);
+    let views = if args.ufo {
+        fg_assets::views::builtin_ufo_views()
+    } else {
+        fg_assets::views::parse(&props_tree)
+    };
     if !views.is_empty() {
         if let Some(number) = args.view {
             props_tree.set(
@@ -926,16 +1063,25 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Superfici Canvas (collimatori, display): il loro contenuto lo dipinge
-    // Nasal, che non abbiamo; le si disegna come **vetro** con lo sfondo della
-    // Canvas invece di lasciarle bianche (C89).
+    // Superfici Canvas (collimatori, display): il contenuto lo dipinge Nasal
+    // (`canvas.new` + `createChild("image")`). Si usano le Canvas **vive** che
+    // gli script hanno dichiarato all'avvio (C215), con lo scan statico come
+    // ripiego quando non c'è il runtime Nasal.
+    let mut canvas_root: Option<std::path::PathBuf> = None;
+    let mut canvas_initial: Vec<fg_assets::canvas::CanvasPlacement> = Vec::new();
     if let Some(xml) = &args.aircraft {
         let root = args
             .aircraft_root
             .clone()
             .unwrap_or_else(|| default_aircraft_root(xml));
-        let placements = fg_assets::canvas::scan_aircraft(&root);
+        let mut placements = fg_assets::canvas::scan_aircraft(&root);
         if !placements.is_empty() {
+            let live_canvases = nasal.as_mut().map(|rt| rt.canvases()).unwrap_or_default();
+            fg_assets::canvas::apply_live_state(&mut placements, &live_canvases);
+        }
+        if !placements.is_empty() {
+            canvas_root = Some(root.clone());
+            canvas_initial = placements.clone();
             let mut applied = 0usize;
             let cache = cache_dir().join("canvas");
             if let Some(l) = live.as_mut() {
@@ -977,11 +1123,32 @@ fn main() -> anyhow::Result<()> {
     }
 
     // F2: livery before upload; the animation plan is evaluated afterwards.
+    let mut livery_root: Option<std::path::PathBuf> = None;
+    let mut livery_slots: Vec<(usize, u8)> = Vec::new();
     if let Some(xml) = &args.aircraft {
         let root = args
             .aircraft_root
             .clone()
             .unwrap_or_else(|| default_aircraft_root(xml));
+        // I mesh che portano la livrea (segnaposto `ITA_2_*_001`/`_002`):
+        // servono all'aggiornamento live quando cambia `/sim/G91/liveries/active/id`
+        // (C216). Registrati **prima** che la livrea sostituisca le texture.
+        if let Some(l) = live.as_ref() {
+            for (i, mesh) in l.scene.meshes.iter().enumerate() {
+                if let Some(path) = &mesh.texture
+                    && let Some(slot) = fg_assets::livery::livery_slot(path)
+                {
+                    livery_slots.push((i, slot));
+                }
+            }
+            if !livery_slots.is_empty() {
+                livery_root = Some(root.clone());
+                log::info!(
+                    "livery: {} mesh con segnaposto livrea (slot 001/002)",
+                    livery_slots.len()
+                );
+            }
+        }
         // 1. il meccanismo di FG: `<animation><type>material</type>` con
         //    `<texture-prop>` (C71). Vale per ogni aereo che dichiara la livrea
         //    nel modello (c172p e compagnia).
@@ -1000,24 +1167,30 @@ fn main() -> anyhow::Result<()> {
         let layers_002 = canvas_layers(&props_tree, "002");
         let cache = cache_dir();
         let n = match (live.as_mut(), ac_scene.as_mut()) {
-            (Some(l), _) => fg_assets::livery::apply_canvas_livery(
+            (Some(l), _) => fg_assets::livery::apply_canvas_livery_with(
                 &mut l.scene,
                 &root,
                 &cache,
                 &layers_001,
                 &layers_002,
+                &livery_tree::load_image,
             )
             .unwrap_or_else(|e| {
                 log::warn!("livery Canvas non applicata ({e:#})");
                 0
             }),
-            (None, Some(s)) => {
-                fg_assets::livery::apply_canvas_livery(s, &root, &cache, &layers_001, &layers_002)
-                    .unwrap_or_else(|e| {
-                        log::warn!("livery Canvas non applicata ({e:#})");
-                        0
-                    })
-            }
+            (None, Some(s)) => fg_assets::livery::apply_canvas_livery_with(
+                s,
+                &root,
+                &cache,
+                &layers_001,
+                &layers_002,
+                &livery_tree::load_image,
+            )
+            .unwrap_or_else(|e| {
+                log::warn!("livery Canvas non applicata ({e:#})");
+                0
+            }),
             _ => 0,
         };
         if n == 0 {
@@ -1118,6 +1291,131 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    // 1. Terrain: `--scenery` (FG's own scenery tree around the start position,
+    // native STG + BTG, followed while flying) or `--obj` (pre-decoded tiles).
+    // It carries the ECEF origin used for placement. The data tree is not part
+    // of this repository: resolved at run time (`FG_ROOT`, ...), above.
+    let start_geod: Option<(f64, f64)> = sim_state
+        .as_ref()
+        .map(|st| (st.lat_deg, st.lon_deg))
+        .or_else(|| {
+            args.at
+                .as_deref()
+                .and_then(|a| parse_at6(a).ok())
+                .map(|(la, lo, _, _, _, _)| (la, lo))
+        })
+        .or_else(|| {
+            args.focus
+                .as_deref()
+                .and_then(|f| parse_geod(f).ok())
+                .map(|(la, lo, _)| (la, lo))
+        })
+        .or_else(|| args.ufo.then_some((47.258_834_77, 11.330_978_76)));
+    // Explicit `--scenery` roots, or auto-detected ones when a start position
+    // is known and no pre-decoded OBJ was given (FG's own scenery folders).
+    let explicit_scenery = !args.scenery.is_empty();
+    let scenery_roots: Vec<PathBuf> = if explicit_scenery {
+        args.scenery.clone()
+    } else if args.obj.is_empty() && start_geod.is_some() {
+        fg_sim::paths::scenery_roots()
+    } else {
+        Vec::new()
+    };
+    let tile_origin = if scenery_roots.is_empty() {
+        args.obj
+            .first()
+            .and_then(|p| fg_assets::obj::origin_of_file(p))
+    } else {
+        None
+    };
+    let materials = match &fgdata {
+        Some(dir) => {
+            // Same region FG would pick for this position (materials differ
+            // by continent: grass, rock, ...).
+            let load = if let Some([x, y, z]) = tile_origin {
+                let (lat, lon, _) = fg_scene::geo::ecef_to_geod(x, y, z);
+                log::info!("materiali: regione a lat={lat:.3} lon={lon:.3}");
+                fg_assets::materials::MaterialLibrary::load_at(dir, lat, lon)
+            } else if let Some((lat, lon)) = start_geod {
+                log::info!("materiali: regione a lat={lat:.3} lon={lon:.3}");
+                fg_assets::materials::MaterialLibrary::load_at(dir, lat, lon)
+            } else {
+                fg_assets::materials::MaterialLibrary::load(dir)
+            };
+            match load {
+                Ok(lib) => Some(lib),
+                Err(e) => {
+                    log::warn!("materiali non caricati ({}): {e}", dir.display());
+                    None
+                }
+            }
+        }
+        None => {
+            log::warn!("FG data non trovata: il terreno resta a colori piatti (usa --fgdata)");
+            None
+        }
+    };
+    let mut terrain_scene = Scene::new();
+    let mut origin = None;
+    let mut world = None;
+    if !scenery_roots.is_empty() {
+        let (lat, lon) = start_geod.unwrap_or((47.258_834_77, 11.330_978_76));
+        let roots_label = scenery_roots
+            .iter()
+            .map(|r| r.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let osm_options = fg_assets::osm::OsmOptions::from_tree(&props_tree);
+        match world::World::start(
+            scenery_roots.clone(),
+            lat,
+            lon,
+            args.scenery_radius,
+            materials.clone(),
+            !args.no_photoscenery,
+            osm_options,
+            fgdata.clone(),
+        ) {
+            Ok((w, scene)) => {
+                log::info!("mondo: radici scenario: {roots_label}");
+                origin = scene.origin_ecef;
+                terrain_scene = scene;
+                // Offscreen: merge the OSM layer into the terrain scene (the
+                // window keeps it as its own GPU scene so it can be toggled
+                // live from the [OSM] tab, C220).
+                if !(args.window || args.out.is_none())
+                    && let Some(osm) = w.merge_osm()
+                {
+                    terrain_scene.merge(osm);
+                }
+                world = Some(w);
+            }
+            // Auto-detection is best effort: a bench with just `--at` must still
+            // render the aircraft when no scenery covers the position.
+            Err(e) if !explicit_scenery => {
+                log::warn!("mondo: scenario automatico non caricato ({roots_label}): {e:#}");
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("scenery {roots_label}"));
+            }
+        }
+    } else if !args.obj.is_empty() {
+        // One tile for a runway shot, a 3x3 block for a valley: they are placed
+        // in the first tile's frame by their own `# gbs` origins (`load_tiles`).
+        terrain_scene = fg_assets::load_tiles(&args.obj, materials.as_ref())
+            .with_context(|| format!("caricamento di {} tile", args.obj.len()))?;
+        origin = terrain_scene.origin_ecef;
+        if args.obj.len() > 1 {
+            log::info!(
+                "terreno: {} tile composti, {} mesh, {} triangoli (riferimento: {})",
+                args.obj.len(),
+                terrain_scene.meshes.len(),
+                terrain_scene.triangle_count(),
+                args.obj[0].display()
+            );
+        }
+    }
+
     // F2: the aircraft stays in model space; a per-frame root matrix places it.
     // Vista dell'aereo scelta (`--view N` o `/sim/current-view/view-number`):
     // vale sia per il render offscreen sia per la finestra (C82). La posa
@@ -1129,7 +1427,7 @@ fn main() -> anyhow::Result<()> {
     // thickness of the engraved panel layers: without this, moving the camera
     // reshuffles their depth comparison (the "noise").
     let mut shift: [f64; 3] = [0.0; 3];
-    if sim_state.is_some() || args.at.is_some() {
+    if sim_state.is_some() || args.at.is_some() || args.ufo {
         if !have_model {
             bail!("--at/--fg richiede --aircraft o --ac");
         }
@@ -1142,8 +1440,11 @@ fn main() -> anyhow::Result<()> {
                 st.pitch_deg,
                 st.roll_deg,
             )
+        } else if let Some(at) = args.at.as_deref() {
+            parse_at6(at)?
         } else {
-            parse_at6(args.at.as_deref().unwrap_or_default())?
+            // --ufo without --at: LOWI (the launcher's default position).
+            parse_at6("47.25883477,11.33097876,584.5,80")?
         };
         let origin = origin.ok_or_else(|| {
             anyhow::anyhow!("--at/--fg richiede un --obj con riga '# gbs' (origine ECEF)")
@@ -1167,7 +1468,7 @@ fn main() -> anyhow::Result<()> {
     // Vista scelta, usata dal render offscreen **e** dalla finestra (C82).
     // La vista si usa **solo se richiesta** (`--view N`): senza, la camera resta
     // quella di sempre (orbita/chase), come prima di C80 (C94).
-    let aircraft_view = if args.view.is_some() && !models.is_empty() {
+    let aircraft_view = if (args.view.is_some() || args.ufo) && !models.is_empty() {
         fg_assets::views::current(&views, &props_tree)
     } else {
         None
@@ -1219,6 +1520,24 @@ fn main() -> anyhow::Result<()> {
         &declared,
         engine_count,
     );
+    // Le manopole delle luci di cabina scrivono `…-bright`, e l'impianto
+    // dell'aereo ne ricava `light-red-console` & co.: se quei valori non
+    // arrivano, la manopola sembra morta (C177). Si dice esplicitamente.
+    let lighting: Vec<&String> = fdm_paths
+        .iter()
+        .filter(|p| p.starts_with("systems/lightning/"))
+        .collect();
+    if !lighting.is_empty() {
+        log::info!(
+            "FDM: {} proprietà di illuminazione richieste: {}",
+            lighting.len(),
+            lighting
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
     if !fdm_paths.is_empty() {
         log::info!(
             "FDM: {} proprietà /fdm/jsbsim da pubblicare: {}…",
@@ -1504,13 +1823,13 @@ fn main() -> anyhow::Result<()> {
         if let Some((lat, lon, _, _)) = placed
             && !terrain_scene.is_empty()
         {
-            log_grounding(
+            grounding::log_grounding(
                 &terrain_scene,
                 &anim.scene,
                 &anim_models,
                 &anim_visible,
                 aircraft_model,
-                GroundCheck {
+                grounding::GroundCheck {
                     at_geod: (lat, lon),
                     // The model is drawn in shifted coordinates (C97), the terrain
                     // is not: without the shift the check measures 1.3 km away.
@@ -1563,6 +1882,58 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Window mode: winit + wgpu surface, orbit camera around the aircraft.
+    // The UFO pointer's state (C222), placed at the start pose. In the window
+    // the frame loop integrates it and enforces the ground clamp.
+    // Does this run render a real aircraft (possibly alongside the UFO camera)?
+    let real_aircraft = args.aircraft.is_some() || args.ac.is_some();
+    let mut ufo = if args.ufo {
+        let (lat, lon, alt, hdg) = placed.unwrap_or((47.258_834_77, 11.330_978_76, 584.5, 80.0));
+        let (ulat, ulon, ualt) = if real_aircraft {
+            // With an aircraft selected the viewpoint starts 12 m behind and
+            // 3 m above it, looking forward along its heading: the aircraft is
+            // already in front of the camera and can be circled from there.
+            let (blat, blon) = fg_scene::geo::direct_geod(lat, lon, hdg + 180.0, 12.0);
+            (blat, blon, alt + 3.0)
+        } else {
+            // C227: standalone UFO starts 300 m above the terrain, at rest.
+            let ground_alt = match origin {
+                Some(o) if !terrain_scene.is_empty() => {
+                    let anchor = fg_scene::geo::geod_to_scene64(o, lat, lon, alt);
+                    let frame = fg_scene::ground::LocalFrame::from_geod(
+                        Vec3::new(anchor[0] as f32, anchor[1] as f32, anchor[2] as f32),
+                        lat,
+                        lon,
+                    );
+                    fg_scene::ground::ground_height_near(&terrain_scene, &frame, 0.0, 0.0, 4.0)
+                        .map(|h| alt + f64::from(h))
+                }
+                _ => None,
+            };
+            let start_alt = ground_alt.unwrap_or(alt) + 300.0;
+            log::info!(
+                "UFO: partenza a {start_alt:.1} m ({} m sopra il terreno), velocità 0",
+                start_alt - ground_alt.unwrap_or(alt)
+            );
+            (lat, lon, start_alt)
+        };
+        let mut u = crate::ufo::Ufo::new(ulat, ulon, ualt, hdg, &props_tree);
+        if real_aircraft {
+            // `/position/*` belongs to the aircraft's FDM.
+            u.set_writes_position(false);
+        }
+        Some(u)
+    } else {
+        None
+    };
+    if let Some(u) = ufo.as_mut() {
+        // Publish the start pose right away so the Property tab / control
+        // socket see `/sim/ufo/*` (and `/position/*` in standalone mode).
+        u.publish(&mut props_tree);
+    }
+    let ufo_model = match (ufo.as_ref(), origin) {
+        (Some(u), Some(o)) => u.placement(o, shift),
+        _ => aircraft_model,
+    };
     if args.window || args.out.is_none() {
         let (center, radius, enu, yaw) = if let Some(st) = &sim_state {
             let origin = origin.ok_or_else(|| {
@@ -1658,7 +2029,15 @@ fn main() -> anyhow::Result<()> {
         };
         let light = sim_state
             .as_ref()
-            .and_then(|st| sun_light_dir(&props, st.lat_deg, st.lon_deg));
+            .map(|st| (st.lat_deg, st.lon_deg))
+            .or_else(|| placed.map(|(la, lo, _, _)| (la, lo)))
+            .or_else(|| {
+                args.focus
+                    .as_deref()
+                    .and_then(|s| parse_geod(s).ok())
+                    .map(|(la, lo, _)| (la, lo))
+            })
+            .and_then(|(la, lo)| sun_light_dir(&props, la, lo));
         // The window keeps its own handle to FG's httpd: a click is *replayed*
         // there (the mirror websocket is read-only), while the reader thread
         // owns the client it polls.
@@ -1769,31 +2148,72 @@ fn main() -> anyhow::Result<()> {
                     .map(|(lat, lon, _)| (lat, lon))
             });
         let ground = match (ground_geod, terrain_scene.is_empty()) {
-            (Some((lat, lon)), false) => Some(window::Ground {
-                frame: fg_scene::ground::LocalFrame::from_geod(Vec3::ZERO, lat, lon),
-                scene: terrain_scene,
-            }),
+            (Some((lat, lon)), false) => Some(window::Ground::new(
+                &terrain_scene,
+                fg_scene::ground::LocalFrame::from_geod(Vec3::ZERO, lat, lon),
+            )),
             _ => None,
         };
+        let osm_gpu = world
+            .as_ref()
+            .and_then(|w| w.merge_osm())
+            .and_then(|scene| match renderer.upload(&scene) {
+                Ok(gpu) => Some(gpu),
+                Err(e) => {
+                    log::warn!("osm: upload fallito: {e:#}");
+                    None
+                }
+            });
+        // C232: airport lighting as 3D objects around the start position.
+        let airport_lights = match (origin, ground_geod, ground.as_ref()) {
+            (Some(o), Some((lat, lon)), Some(g)) => crate::airport_lights::load(
+                nav_store.as_ref(),
+                o,
+                g,
+                lat,
+                lon,
+                &renderer,
+                &props_tree,
+            ),
+            _ => None,
+        };
+        let (airport_lights_gpu, airport_lights_meta) =
+            airport_lights.map_or((None, None), |v| (Some(v.gpu), Some(v.meta)));
         return window::run(
             renderer,
             window::WindowScene {
                 static_scene: terrain_gpu,
+                osm_scene: osm_gpu,
+                airport_lights: airport_lights_gpu,
+                airport_lights_meta,
+                airport_lights_ref: ground_geod,
+                airport_models_sig: Some(crate::airport_lights::models_signature(&props_tree)),
+                nav_store: nav_store.clone(),
+                world: world.take(),
                 replay: fg_write.map(interact::FgReplay::spawn),
                 visual,
                 picker,
                 driven,
                 aircraft: aircraft_gpu,
                 aircraft_model,
+                ufo,
+                ufo_model,
+                has_aircraft: real_aircraft,
+                origin_ecef: origin,
                 anim: live.take(),
                 live: bridge,
                 nasal,
+                canvas_root: canvas_root.take(),
+                canvas_initial: std::mem::take(&mut canvas_initial),
+                livery_root: livery_root.take(),
+                livery_slots: std::mem::take(&mut livery_slots),
                 fdm_outputs: fdm_paths.clone(),
                 // I comandi: ciò che gli script dell'aereo **scrivono** sotto
                 // `/fdm/jsbsim/**` deve arrivare alla fisica anche quando l'FDM
                 // pubblica lo stesso nodo (C159).
                 fdm_commands: fdm_commands.clone(),
                 fdm_roots: decl.roots.clone(),
+                route: route.take(),
                 props: props_tree,
                 view: aircraft_view.clone(),
                 views: views.clone(),
@@ -1805,6 +2225,9 @@ fn main() -> anyhow::Result<()> {
                 // fissi, e terreno e aereo restavano a 1,3 km l'uno dall'altro.
                 shift: Some(shift),
                 ground,
+                geod: ground_geod,
+                moon: None,
+                hud,
             },
             view,
             window::StartView {
@@ -1825,7 +2248,27 @@ fn main() -> anyhow::Result<()> {
                 look_yaw: args.look_yaw,
                 look_pitch: args.look_pitch,
                 api,
+                fgdata: fgdata.clone(),
+                views_enabled: args.views_enabled.as_deref().map(|text| {
+                    text.split(',')
+                        .filter_map(|s| s.trim().parse::<i32>().ok())
+                        .collect()
+                }),
             },
+        );
+    }
+
+    // Headless (`--out`): there is no frame loop, so the plan is published once
+    // — what the window does on every change (`App::pump_route`). Without it a
+    // bench could not see what the aircraft's scripts would see.
+    if let Some(route) = route.as_mut() {
+        route.publish_route(&mut props_tree);
+        let guidance = fg_route::Guidance::from_tree(&props_tree);
+        route.update(&mut props_tree, &guidance);
+        log::info!(
+            "route-manager: specchiato ({} leghe, {:.1} nm)",
+            route.plan().map(|p| p.num_legs()).unwrap_or(0),
+            route.plan().map(|p| p.total_distance_nm()).unwrap_or(0.0)
         );
     }
 
@@ -1844,9 +2287,16 @@ fn main() -> anyhow::Result<()> {
         let (lat, lon) = placed.map(|(la, lo, _, _)| (la, lo)).unwrap_or((0.0, 0.0));
         let enu = fg_scene::geo::enu_basis(lat, lon);
         let up = Vec3::new(enu.2[0] as f32, enu.2[1] as f32, enu.2[2] as f32);
+        // UFO view 0 looks from the pointer; with an aircraft loaded, view 1 is
+        // its external chase/orbit view.
+        let camera_model = if args.ufo && (v.number == 0 || !real_aircraft) {
+            ufo_model
+        } else {
+            aircraft_model
+        };
         window::aircraft_camera(
             v,
-            aircraft_model,
+            camera_model,
             model_center,
             model_radius,
             up,
@@ -2043,9 +2493,56 @@ fn main() -> anyhow::Result<()> {
         let Some(anim) = live.as_mut() else {
             bail!("--pick-at richiede --aircraft");
         };
+        // Le pose **con l'occhio** vanno valutate prima di lanciare il raggio: la
+        // visibilità di un pezzo dipende dalle sue `<condition>` e dai `select`,
+        // e con l'array vecchio il picker saltava comandi che sullo schermo ci
+        // sono (C178: "nessun oggetto cliccabile" su una manopola visibile).
+        {
+            let eye_local = aircraft_model.inverse().transform_point3(camera.eye);
+            let ctx = fg_assets::live::EvalCtx {
+                eye_local: Some(eye_local),
+            };
+            anim.evaluate_with(&props_tree, 0.0, &ctx, &mut anim_models, &mut anim_visible);
+        }
         let picker = pick::Picker::build(&anim.scene, anim.picks(), anim.knobs());
         let driven = interact::Driven::from_model(anim);
         let (origin, dir) = pick::ray(&camera, args.width, args.height, v[0] as f32, v[1] as f32);
+        // Dove il *renderer* proietta i bersagli: se questa non è la riga del
+        // pixel richiesto, raggio e immagine non sono d'accordo e il difetto è
+        // nella camera, non nel pick.
+        for t in picker
+            .targets
+            .iter()
+            .take(400)
+            .filter(|t| t.name.contains("I_Knob"))
+        {
+            let mesh = &anim.scene.meshes[t.mesh];
+            let m = aircraft_model
+                * anim_models
+                    .get(t.mesh)
+                    .map(|p| p.model)
+                    .unwrap_or(Mat4::IDENTITY);
+            let c = (mesh.bounds().min + mesh.bounds().max) * 0.5;
+            let clip = camera.view_proj * m.transform_point3(c).extend(1.0);
+            if clip.w > 1e-4 {
+                let x = (clip.x / clip.w * 0.5 + 0.5) * args.width as f32;
+                let y = (0.5 - clip.y / clip.w * 0.5) * args.height as f32;
+                log::info!(
+                    "pick: «{}» (mesh {}) proiettata a ({x:.0}, {y:.0})",
+                    t.name,
+                    t.mesh
+                );
+            }
+        }
+        log::info!(
+            "pick: pixel ({}, {}) → origine {:?} direzione {:?} ({} target nel picker, camera eye {:?})",
+            v[0],
+            v[1],
+            origin,
+            dir,
+            picker.targets.len(),
+            camera.eye
+        );
         let hit = picker.hit(
             &anim.scene,
             &anim_models,
@@ -2215,13 +2712,38 @@ fn main() -> anyhow::Result<()> {
 
     camera.sky_visible = !args.no_sky;
     camera.shadows = !args.no_shadows;
+    camera.night_light = crate::scene_light::night_light(&props_tree);
+    // Haze/visibility from FG's weather properties (METAR / local weather).
+    weather::apply_initial(&mut camera, &props);
     if let Some((lat, lon)) = geo_hint {
+        if sim_state.is_none() {
+            crate::sun::publish_ephemeris(&mut props_tree, lat, lon);
+        }
         let (east, north, up) = fg_scene::geo::enu_basis(lat, lon);
         let basis = |b: [f64; 3]| Vec3::new(b[0] as f32, b[1] as f32, b[2] as f32);
         camera.sky_up = basis(up);
-        let fg_sun = sim_state
-            .as_ref()
-            .and_then(|st| sun_light_dir(&props, st.lat_deg, st.lon_deg));
+        // The sun comes from the live state when there is one, otherwise from
+        // the placed position + `/sim/time/gmt` (ephemeris.rs: a night bench
+        // needs no FlightGear).
+        let fg_sun = geo_hint.and_then(|(la, lo)| sun_light_dir(&props, la, lo));
+        // Una riga sola, e si sa se la scena è di giorno o di notte: senza
+        // questa, "la notte non si vede" non si distingue da "l'ora non è
+        // arrivata" (`/sim/time/gmt` non impostata, o pagina vecchia).
+        if let (Some(dir), Some((la, lo))) = (fg_sun, geo_hint) {
+            let (_, _, up) = fg_scene::geo::enu_basis(la, lo);
+            let up = Vec3::new(up[0] as f32, up[1] as f32, up[2] as f32);
+            let elevation = (-dir).normalize_or(Vec3::Y).dot(up).clamp(-1.0, 1.0);
+            log::info!(
+                "sole: elevazione {:.1}° (fattore {:.2}) — /sim/time/gmt = {}",
+                elevation.asin().to_degrees(),
+                ((elevation + 0.02) / 0.14).clamp(0.0, 1.0),
+                props
+                    .get("/sim/time/gmt")
+                    .map(|v| v.as_text().unwrap_or("<non testo>").to_string())
+                    .unwrap_or_else(|| "<assente: ora di sistema>".into())
+            );
+        }
+        crate::sun::apply_moon(&mut camera, &props_tree, lat, lon);
         camera.sun_dir = match fg_sun {
             Some(dir) => -dir,
             None => {
@@ -2240,7 +2762,7 @@ fn main() -> anyhow::Result<()> {
     // Luci dell'aereo (C79): si scelgono rispetto all'occhio, così da dentro si
     // prendono le `canopy-ambient-*` e da fuori i fari (C80).
     if let Some(l) = live.as_ref() {
-        let lights = scene_lights(l, &props_tree, 1.0);
+        let lights = crate::scene_light::aircraft_lights(l, &props_tree, 1.0);
         log::info!(
             "luci di scena: {} dichiarate, 8 al massimo per frame (scelte rispetto all'occhio)",
             lights.len()
@@ -2250,9 +2772,11 @@ fn main() -> anyhow::Result<()> {
         if log::log_enabled!(log::Level::Debug) {
             for l in lights.iter().take(3) {
                 log::debug!(
-                    "luce: pos={:?} colore={:?} intensita={:.2} att={:?} spot={}",
+                    "luce: pos={:?} amb={:?} diff={:?} spec={:?} intensita={:.2} att={:?} spot={}",
                     l.position,
-                    l.color,
+                    l.ambient,
+                    l.diffuse,
+                    l.specular,
                     l.intensity,
                     l.attenuation,
                     l.spot
@@ -2262,7 +2786,7 @@ fn main() -> anyhow::Result<()> {
         if std::env::var_os("FG_NO_LIGHTS").is_some() {
             log::info!("luci disattivate (FG_NO_LIGHTS): A/B del contributo");
         } else {
-            renderer.set_lights(&lights, Some(eye_model));
+            renderer.set_lights(&lights, Some(eye_model), aircraft_model);
         }
     }
 
@@ -2310,12 +2834,62 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    // C232: airport lighting as 3D objects (headless/offscreen path too).
+    let light_ref = placed
+        .map(|(la, lo, _, _)| (la, lo))
+        .or_else(|| sim_state.as_ref().map(|st| (st.lat_deg, st.lon_deg)))
+        .or_else(|| {
+            args.focus
+                .as_deref()
+                .and_then(|f| parse_geod(f).ok())
+                .map(|(la, lo, _)| (la, lo))
+        });
+    let airport_lights = crate::airport_lights::load_headless(
+        nav_store.as_ref(),
+        origin,
+        &terrain_scene,
+        light_ref,
+        &renderer,
+        &props_tree,
+    );
+    if let Some(view) = &airport_lights {
+        let gate = crate::airport_lights::light_gate(&camera, &props_tree);
+        let viewer = placed
+            .map(|(la, lo, al, _)| (la, lo, al))
+            .or_else(|| {
+                sim_state
+                    .as_ref()
+                    .map(|st| (st.lat_deg, st.lon_deg, st.alt_m))
+            })
+            .or_else(|| light_ref.map(|(la, lo)| (la, lo, 0.0)));
+        let eye_scene = [
+            camera.eye.x + shift[0] as f32,
+            camera.eye.y + shift[1] as f32,
+            camera.eye.z + shift[2] as f32,
+        ];
+        let min_angle = crate::airport_lights::min_light_angle(args.height, camera.fov_deg);
+        let distance_reduction = crate::airport_lights::distance_reduction_from_tree(&props_tree);
+        let angles = crate::airport_lights::angles_from_tree(&props_tree);
+        let poses = view.meta.poses_with_settings(
+            gate,
+            viewer,
+            0.0,
+            Some(eye_scene),
+            min_angle,
+            distance_reduction,
+            &angles,
+        );
+        renderer.update_mesh_state(&view.gpu, &poses)?;
+    }
     let shift_m = Mat4::from_translation(-Vec3::new(
         shift[0] as f32,
         shift[1] as f32,
         shift[2] as f32,
     ));
     let mut groups: Vec<fg_render::DrawGroup<'_>> = Vec::new();
+    if let Some(view) = &airport_lights {
+        groups.push(fg_render::DrawGroup::new(&view.gpu, shift_m));
+    }
     if let Some(scene) = &terrain_gpu {
         // Il terreno resta cotto nella sua origine: lo si sposta col gruppo.
         groups.push(fg_render::DrawGroup::new(scene, shift_m));
@@ -2334,16 +2908,35 @@ fn main() -> anyhow::Result<()> {
         log::info!("submodels: {sub_drawn} gruppi disegnati");
     }
 
+    // Diagnostic: what covers the frame (`FG_DUMP_VISIBLE=1`).
+    visible::dump_if_due(&groups, &camera);
     let frames = args.frames.max(1);
+    // Bench hook: a moving camera, so the temporal accumulation is measured on
+    // the motion it will actually see (it has no reprojection yet). The step is
+    // relative to the *end* of the run, so a `--frames 1` shot lands on the same
+    // pose as the last frame of the moving run: the diff isolates the history.
+    let step = bench::CameraStep::parse(&args.move_per_frame)?;
+    renderer.set_exposure(crate::scene_light::exposure_ev(&props_tree));
     let mut submit_ms = Vec::with_capacity(frames as usize);
     let t_loop = Instant::now();
-    for _ in 0..frames {
+    for i in 0..frames {
         let t = Instant::now();
-        renderer.render_groups(&groups, &camera)?;
+        renderer.render_groups(&groups, &step.camera(&camera, frames, i))?;
         submit_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     renderer.wait_idle()?;
     let frame_ms = t_loop.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+    // The HUD is not part of the scene budget: drawn once, on the saved frame.
+    if let Some(list) = hud.frame(&props_tree) {
+        let t = Instant::now();
+        renderer.draw_hud(&list);
+        renderer.wait_idle()?;
+        log::info!(
+            "HUD: {} quads in {:.2} ms",
+            list.quads().len(),
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 
     let t_read = Instant::now();
     let rgba = renderer.read_rgba()?;
@@ -2488,194 +3081,36 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The renderer identifies itself to aircraft data: `/sim/rendering/fgfs-neo`
+/// (numeric flag, readable from Nasal and XML conditions) and
+/// `/sim/rendering/engine` = `"fgfs-neo"`.
+fn publish_engine_id(tree: &mut fg_props::Tree) {
+    tree.set("/sim/rendering/fgfs-neo", fg_props::PropValue::Int(1));
+    tree.set(
+        "/sim/rendering/engine",
+        fg_props::PropValue::String("fgfs-neo".into()),
+    );
+    let gain = crate::scene_light::LIGHT_GAIN_PATH;
+    if tree.get(gain).is_none() {
+        tree.set(
+            gain,
+            fg_props::PropValue::Float(f64::from(crate::scene_light::DEFAULT_LIGHT_GAIN)),
+        );
+    }
+    let exposure = crate::scene_light::EXPOSURE_EV_PATH;
+    if tree.get(exposure).is_none() {
+        tree.set(
+            exposure,
+            fg_props::PropValue::Float(f64::from(crate::scene_light::DEFAULT_EXPOSURE_EV)),
+        );
+    }
+}
+
 /// Direction *from* the sun, in scene coordinates, from FG's ephemeris.
 ///
 /// `/ephemeris/sun/local` is the unit vector to the sun in FG's local frame
 /// (x north, y east, z up); the shader wants the direction the light travels
 /// (`-u.light_dir` is "towards the light"), so we return the opposite.
-/// Grounding check: distance between the lowest point of the model and the
-/// terrain right below it.
-///
-/// The model altitude (`--at`, `/position/altitude-ft`, `FGNetFDM`) is the
-/// **reference point**, not the wheels: ground contact comes from the geometry
-/// of the animated pose, as in FG. Here we only measure it: if the lowest point
-/// is not on the terrain, the aircraft is sunk or floating. Apron can be metres
-/// above the adjacent grass, so the terrain is sampled *under the wheel* within
-/// a couple of metres.
-/// Where the grounding check measures, and how the number has to be reported.
-struct GroundCheck<'a> {
-    /// Geodetic position the local vertical is built on.
-    at_geod: (f64, f64),
-    /// Floating origin of the root matrix (C97): the terrain keeps tile coords.
-    shift: [f64; 3],
-    /// Loaded with `--skip`: the lowest point may be another piece.
-    reduced: bool,
-    /// Restrict the check to mesh names containing this text.
-    only: Option<&'a str>,
-}
-
-fn log_grounding(
-    terrain: &fg_scene::Scene,
-    models: &fg_scene::Scene,
-    poses: &[MeshPose],
-    visible: &[bool],
-    root: Mat4,
-    check: GroundCheck<'_>,
-) {
-    let GroundCheck {
-        at_geod,
-        shift,
-        reduced,
-        only,
-    } = check;
-    // The scene is ECEF: heights are measured along the local vertical, not Z.
-    let frame = fg_scene::ground::LocalFrame::from_geod(Vec3::ZERO, at_geod.0, at_geod.1);
-    let shift = Vec3::new(shift[0] as f32, shift[1] as f32, shift[2] as f32);
-    // The five lowest meshes: without knowing *which* piece touches the ground,
-    // "floating" and "sunk" are opinions without evidence.
-    let mut per_mesh: Vec<(f32, Vec3, String)> = Vec::new();
-    for (i, mesh) in models.meshes.iter().enumerate() {
-        if !visible.get(i).copied().unwrap_or(true) {
-            continue;
-        }
-        if let Some(f) = only {
-            if !mesh.name.contains(f) {
-                continue;
-            }
-        }
-        let m = root * poses.get(i).map(|p| p.model).unwrap_or(Mat4::IDENTITY);
-        let mut zmin = f32::INFINITY;
-        let mut pmin = Vec3::ZERO;
-        for p in &mesh.positions {
-            // Tile coordinates: the model is placed in the shifted frame (C97).
-            let w = m.transform_point3(Vec3::from_array(*p)) + shift;
-            if w.z < zmin {
-                zmin = w.z;
-                pmin = frame.to_local(w);
-            }
-        }
-        if zmin.is_finite() {
-            per_mesh.push((pmin.z, pmin, mesh.name.clone()));
-        }
-    }
-    per_mesh.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    if per_mesh.is_empty() {
-        return;
-    }
-    log::debug!(
-        "grounding: lowest meshes {}",
-        per_mesh
-            .iter()
-            .take(5)
-            .map(|(z, p, n)| format!("{n} z={z:.2} en=({:.1},{:.1})", p.x, p.y))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let (lowest, at, who) = (per_mesh[0].0, per_mesh[0].1, per_mesh[0].2.as_str());
-    let Some(ground) = fg_scene::ground::ground_height_near(terrain, &frame, at.x, at.y, 2.0)
-    else {
-        log::info!(
-            "grounding: no terrain under {who} (x={:.1}, y={:.1})",
-            at.x,
-            at.y
-        );
-        return;
-    };
-    let delta = lowest - ground;
-    if reduced {
-        // Modello caricato senza alcune parti (`--skip`): il punto più basso
-        // può essere un altro (senza carrello anteriore tocca un faro), quindi
-        // l'appoggio non è verificabile. Si dice, non si allarma.
-        log::info!(
-            "grounding: not checkable on a reduced model (--skip): lowest {who} at {delta:+.2} m from the terrain"
-        );
-        return;
-    }
-    if delta < -0.08 {
-        log::warn!(
-            "grounding: {who} is {:.2} m BELOW the terrain (lowest z={lowest:.2} m, ground z={ground:.2} m): aircraft sunk",
-            -delta
-        );
-    } else if delta > 0.35 {
-        log::warn!(
-            "grounding: {who} is {delta:.2} m above the terrain (lowest z={lowest:.2} m, ground z={ground:.2} m): aircraft floating - check the altitude convention"
-        );
-    } else {
-        log::info!(
-            "grounding: lowest {who} at {delta:+.3} m from the terrain (z={lowest:.2} m, ground z={ground:.2} m)"
-        );
-    }
-}
-
-/// Ray through a pixel of the view (`fov_deg` is the vertical field of view).
-fn sun_light_dir(props: &PropMap, lat_deg: f64, lon_deg: f64) -> Option<Vec3> {
-    let x = get_number(props, "/ephemeris/sun/local/x", f64::NAN);
-    let y = get_number(props, "/ephemeris/sun/local/y", f64::NAN);
-    let z = get_number(props, "/ephemeris/sun/local/z", f64::NAN);
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        return None;
-    }
-    let (e, n, u) = fg_scene::geo::enu_basis(lat_deg, lon_deg);
-    let vec = |b: [f64; 3], k: f64| Vec3::new(b[0] as f32, b[1] as f32, b[2] as f32) * k as f32;
-    let to_sun = vec(n, x) + vec(e, y) + vec(u, z);
-    let to_sun = to_sun.normalize_or(Vec3::Y);
-    Some(-to_sun)
-}
-
-/// Livery catalogs in the property tree: `/sim/<aereo>/liveries` with a
-/// `livery[n]` list (the G91 layout, `Models/G91_Params.xml`). FG standard
-/// aircraft use `<texture-prop>` in the model XML instead (see C71).
-fn livery_catalogs(tree: &fg_props::Tree) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(sim) = tree.get_node("/sim") else {
-        return out;
-    };
-    for child in tree.children(sim, None) {
-        let base = tree.path_of(child);
-        let Some(liveries) = tree.get_node(&format!("{base}/liveries")) else {
-            continue;
-        };
-        // `livery[1]`, `livery[2]`, ...: no element at index 0.
-        if !tree.children(liveries, Some("livery")).is_empty() {
-            out.push(format!("{base}/liveries"));
-        }
-    }
-    out
-}
-
-/// The Canvas layers of one side of a G91 livery, as `set_livery.nas` builds
-/// them: base image, optional dirt (`dirty_set`) and the symbol records.
-fn canvas_layers(tree: &fg_props::Tree, suffix: &str) -> fg_assets::livery::CanvasLayers {
-    let get = |path: &str| tree.get_text(path).map(|t| t.to_string());
-    let symbols = (1..=5)
-        .filter_map(|i| get(&format!("/sim/G91/liveries/active/symbol_{i:02}")))
-        .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>();
-    fg_assets::livery::CanvasLayers {
-        base: get(&format!("/sim/G91/liveries/active/livery_{suffix}")),
-        dirty: get(&format!("/sim/G91/liveries/active/dirty_{suffix}")),
-        dirty_set: tree.get_number("/sim/G91/liveries/active/dirty_set", 0.0) != 0.0,
-        symbols_dir: get("/sim/G91/liveries/active/symbols_path"),
-        symbols,
-    }
-}
-
-/// Cache of the generated liveries (`assets/cache/livery`, gitignored).
-fn cache_dir() -> std::path::PathBuf {
-    let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let direct = base.join("assets/cache/livery");
-    if base.join("crates").is_dir() {
-        direct
-    } else {
-        base.join("renderer/assets/cache/livery")
-    }
-}
-
-/// Stato "parcheggiato" quando **non c'è nessuna sorgente di FDM** (né FG né
-/// JSBSim): senza, le `<rotate>` del carrello leggono `gear/gear/position-norm`
-/// = 0 (assente) e l'aereo resta **a carrello retratto** con le porte chiuse,
-/// quindi i carrelli non si vedono (C94). I valori mancanti soltanto: se FG o
-/// il FDM sono collegati, i loro valori vincono.
 fn seed_parked_state(tree: &mut fg_props::Tree) {
     use fg_props::{PropValue, Tree};
     let set_if_missing = |tree: &mut Tree, path: &str, value: f64| {
@@ -2707,56 +3142,6 @@ fn seed_parked_state(tree: &mut fg_props::Tree) {
         }
     }
     log::debug!("stato parcheggiato: carrello giù, ruote ferme (nessun FDM)");
-}
-
-/// Converte le luci dell'aereo (`<light>` negli XML, C78) in luci di scena per
-/// il renderer (C79). `range` limita l'effetto: oltre 1/(c+l·d+q·d²) è < 1/255.
-fn scene_lights(
-    live: &fg_assets::live::LiveModel,
-    props: &fg_props::Tree,
-    sun_intensity: f32,
-) -> Vec<fg_scene::Light> {
-    live.lights(props)
-        .into_iter()
-        .filter(|(_, intensity)| *intensity > 0.001)
-        .map(|(light, intensity)| {
-            let [c, l, q] = light.attenuation;
-            // distanza alla quale l'attenuazione scende sotto 1/255
-            let range = if q > 1e-6 {
-                ((-l + (l * l + 4.0 * q * 255.0).sqrt()) / (2.0 * q)).max(1.0)
-            } else if l > 1e-6 {
-                ((255.0 - c) / l).max(1.0)
-            } else {
-                1.0e4
-            };
-            fg_scene::Light {
-                position: light.position,
-                // FG somma **ambient + diffuse**: molte luci di cabina hanno
-                // diffuse=0 e ambient>0 (canopy-ambient-*), quindi usare solo il
-                // diffuse le rendeva invisibili (C80).
-                color: [
-                    (light.diffuse[0] + light.ambient[0]).min(1.0),
-                    (light.diffuse[1] + light.ambient[1]).min(1.0),
-                    (light.diffuse[2] + light.ambient[2]).min(1.0),
-                ],
-                // le luci degli aerei sono "forti": si scalano con l'intensità
-                // della luce solare così di giorno non bruciano la scena
-                // `FG_LIGHT_GAIN` = sonda/moltiplicatore per tarare i valori
-                // dei `<light>` (in FG la scala dipende dall'effetto che li usa).
-                intensity: intensity
-                    * sun_intensity.max(0.05)
-                    * std::env::var("FG_LIGHT_GAIN")
-                        .ok()
-                        .and_then(|v| v.parse::<f32>().ok())
-                        .unwrap_or(1.0),
-                direction: light.direction,
-                attenuation: light.attenuation,
-                spot: light.kind == fg_assets::lights::LightKind::Spot,
-                spot_exponent: light.spot_exponent.max(1.0),
-                range,
-            }
-        })
-        .collect()
 }
 
 /// FG-side property defaults the aircraft's JSBSim model expects to find.
@@ -2957,15 +3342,18 @@ fn jsbsim_config(
         aircraft_root.join("Systems"),
         fgdata.join("Aircraft/Generic/JSBSim/Systems"),
     ];
-    for (path, value) in fg_sim::jsbsim::engine_mirror_seeds(fg_sim::jsbsim::engine_count(
-        &model_xml,
-        &engine_systems,
-    )) {
+    let engines = fg_sim::jsbsim::engine_count(&model_xml, &engine_systems);
+    for (path, value) in fg_sim::jsbsim::engine_mirror_seeds(engines) {
         match seed.iter_mut().find(|(existing, _)| *existing == path) {
             Some(slot) => slot.1 = value,
             None => seed.push((path, value)),
         }
     }
+    // FG's controls→FCS glue (`fg_sim::jsbsim::glue`, C169): the nodes it
+    // reads are FG's `FGControls` tied properties, which exist before the model
+    // runs. They cannot travel as `--property` (FG's JSBSim wrapper only applies
+    // those to names containing `simulation`), so they are declared in the
+    // copied model — see `Config::glue_inputs`.
     for (path, value) in [
         ("/position/latitude-deg", initial.lat_deg),
         ("/position/longitude-deg", initial.lon_deg),
@@ -2989,6 +3377,7 @@ fn jsbsim_config(
         model_xml,
         initial,
         seed,
+        glue_inputs: fg_sim::jsbsim::glue::sources(engines),
         fdm_port: args.fdm_port,
         ctrl_port: args.ctrl_port,
         rate_hz: args.fdm_rate.max(1),
@@ -3014,49 +3403,47 @@ fn jsbsim_config(
     })
 }
 
-fn parse_geod(s: &str) -> anyhow::Result<(f64, f64, f64)> {
-    let v: Vec<f64> = s
-        .split(',')
-        .map(|p| p.trim().parse::<f64>())
-        .collect::<Result<_, _>>()
-        .with_context(|| format!("coordinate non valide: {s:?} (atteso LAT,LON,ALT)"))?;
-    if v.len() != 3 {
-        bail!("coordinate non valide: {s:?} (atteso LAT,LON,ALT)");
+/// The route manager the window owns (`FGRouteMgr`, A18/R5).
+///
+/// The plan's identifiers are resolved in the navigation database, so the store
+/// is asked for its snapshot: when a flight plan is requested the load is made
+/// synchronous (`reload_now`) — FG also loads the plan at start-up, before the
+/// first frame, and a plan that silently lost its waypoints because the database
+/// was still in the background would be worse than 0.5 s of start-up.
+fn route_manager(
+    path: Option<&std::path::Path>,
+    activate: bool,
+    store: Option<std::sync::Arc<fg_assets::navdata::Store>>,
+    props: &fg_props::Tree,
+) -> fg_route::RouteManager {
+    // The database is already loading in the background (`Store::start`): wait
+    // for it instead of loading it a second time (5 s measured on the 2024 data).
+    // Always wait, not only with `--flight-plan`: an empty route manager also
+    // resolves identifiers as soon as a waypoint is typed (`@INSERT1:KTI`).
+    let navdata = store.and_then(|store| store.wait_ready(std::time::Duration::from_secs(30)));
+    if path.is_some() && navdata.is_none() {
+        log::warn!(
+            "route-manager: nessun dato di navigazione, gli identificativi non si risolvono"
+        );
     }
-    Ok((v[0], v[1], v[2]))
-}
-
-/// `LAT,LON,ALT,HDG` or `LAT,LON,ALT,HDG,PITCH,ROLL` (degrees).
-fn parse_at6(s: &str) -> anyhow::Result<(f64, f64, f64, f64, f64, f64)> {
-    let v: Vec<f64> = s
-        .split(',')
-        .map(|p| p.trim().parse::<f64>())
-        .collect::<Result<_, _>>()
-        .with_context(|| format!("--at non valido: {s:?}"))?;
-    match v.len() {
-        4 => Ok((v[0], v[1], v[2], v[3], 0.0, 0.0)),
-        6 => Ok((v[0], v[1], v[2], v[3], v[4], v[5])),
-        _ => anyhow::bail!("--at: attesi LAT,LON,ALT,HDG[,PITCH[,ROLL]], ricevuto {s:?}"),
+    let mut plan = fg_route::FlightPlan::new(navdata);
+    if let Some(path) = path {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match plan.load_xml(&text) {
+                Ok(()) => log::info!("route-manager: piano letto da {}", path.display()),
+                Err(e) => log::warn!("route-manager: {} illeggibile: {e}", path.display()),
+            },
+            Err(e) => log::warn!("route-manager: {} non leggibile: {e}", path.display()),
+        }
     }
-}
-
-fn default_aircraft_root(xml: &Path) -> PathBuf {
-    let parent = xml.parent().unwrap_or_else(|| Path::new("."));
-    if parent.file_name().and_then(|n| n.to_str()) == Some("Models") {
-        parent.parent().unwrap_or(parent).to_path_buf()
-    } else {
-        parent.to_path_buf()
+    // The profile is the aircraft's own (`/aircraft/performance/*`, or a category
+    // from its tags): the turn radius of every leg comes from it.
+    let perf = fg_route::AircraftPerformance::from_props(props);
+    let mut mgr = fg_route::RouteManager::new(perf.clone());
+    mgr.set_plan(plan);
+    mgr.set_performance(perf);
+    if activate {
+        mgr.activate();
     }
-}
-
-fn parse_prop_value(s: &str) -> PropValue {
-    if s.eq_ignore_ascii_case("true") {
-        PropValue::Bool(true)
-    } else if s.eq_ignore_ascii_case("false") {
-        PropValue::Bool(false)
-    } else if let Ok(v) = s.parse::<f64>() {
-        PropValue::Number(v)
-    } else {
-        PropValue::Text(s.to_string())
-    }
+    mgr
 }

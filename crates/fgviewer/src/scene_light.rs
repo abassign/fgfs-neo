@@ -167,6 +167,90 @@ impl SceneColors {
     }
 }
 
+/// Personal scale for the aircraft `<light>` intensities: the G91 data is too
+/// bright in the HDR chain, so the standard value is 0.35 (C185).
+/// Live-adjustable from the Debug tab (`/sim/rendering/aircraft-light-gain`);
+/// `FG_LIGHT_GAIN` still overrides it for benchmarks/probes.
+pub const LIGHT_GAIN_PATH: &str = "/sim/rendering/aircraft-light-gain";
+pub const DEFAULT_LIGHT_GAIN: f32 = 0.35;
+
+/// Visual sensitivity in EV stops (log2 exposure): +1 doubles the radiance,
+/// -1 halves it. Live-adjustable from the launcher's Debug tab and persisted in
+/// `launcher-memory.json` (`options.exposure_ev`, C208).
+pub const EXPOSURE_EV_PATH: &str = "/sim/rendering/exposure-ev";
+pub const DEFAULT_EXPOSURE_EV: f32 = 0.0;
+
+/// Colour and density of the emitted night light (C231): the six
+/// `/sim/rendering/osm/night/*` sliders, read live every frame.
+pub fn night_light(props: &fg_props::Tree) -> [f32; 3] {
+    let opts = fg_assets::osm::OsmOptions::from_tree(props);
+    fg_assets::osm_night::light_color(&opts)
+}
+
+pub fn exposure_ev(props: &fg_props::Tree) -> f32 {
+    props
+        .get_number(EXPOSURE_EV_PATH, f64::from(DEFAULT_EXPOSURE_EV))
+        .clamp(-8.0, 8.0) as f32
+}
+
+pub fn gain(props: &fg_props::Tree) -> f32 {
+    if let Some(v) = std::env::var("FG_LIGHT_GAIN")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        return v;
+    }
+    props.get_number(LIGHT_GAIN_PATH, f64::from(DEFAULT_LIGHT_GAIN)) as f32
+}
+
+/// Converte le luci dell'aereo (`<light>` negli XML, C78) in luci di scena per
+/// il renderer (C79). `range` limita l'effetto: oltre 1/(c+l·d+q·d²) è < 1/255.
+pub fn aircraft_lights(
+    live: &fg_assets::live::LiveModel,
+    props: &fg_props::Tree,
+    sun_intensity: f32,
+) -> Vec<fg_scene::Light> {
+    live.lights(props)
+        .into_iter()
+        .filter(|(_, intensity)| *intensity > 0.001)
+        .map(|(light, intensity)| {
+            let [c, l, q] = light.attenuation;
+            // `<range-m>` dichiarato vince; altrimenti la distanza alla quale
+            // l'attenuazione OSG scende sotto 1/255.
+            let range = if light.range_m > 0.0 {
+                light.range_m
+            } else if q > 1e-6 {
+                ((-l + (l * l + 4.0 * q * 255.0).sqrt()) / (2.0 * q)).max(1.0)
+            } else if l > 1e-6 {
+                ((255.0 - c) / l).max(1.0)
+            } else {
+                1.0e4
+            };
+            fg_scene::Light {
+                position: light.position,
+                // FG's legacy channels, kept separate: `ambient` is uniform,
+                // `diffuse` follows N·L, `specular` is the highlight — the G91's
+                // `canopy-ambient-gray-specular` is a specular-only light and
+                // summing the channels made it invisible (C181).
+                ambient: [light.ambient[0], light.ambient[1], light.ambient[2]],
+                diffuse: [light.diffuse[0], light.diffuse[1], light.diffuse[2]],
+                specular: [light.specular[0], light.specular[1], light.specular[2]],
+                // le luci degli aerei sono "forti": si scalano con l'intensità
+                // della luce solare così di giorno non bruciano la scena
+                // `FG_LIGHT_GAIN` = sonda/moltiplicatore per tarare i valori
+                // dei `<light>` (in FG la scala dipende dall'effetto che li usa).
+                intensity: intensity * sun_intensity.max(0.05) * gain(props),
+                direction: light.direction,
+                attenuation: light.attenuation,
+                spot: light.kind == fg_assets::lights::LightKind::Spot,
+                spot_exponent: light.spot_exponent,
+                spot_cutoff_cos: light.spot_cutoff_cos(),
+                range,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +293,15 @@ mod tests {
                 .any(|(p, _)| *p == "/rendering/scene/ambient/red")
         );
         assert!(props.iter().any(|(p, _)| *p == "/sim/time/sun-angle-rad"));
+    }
+
+    #[test]
+    fn visual_sensitivity_is_a_logarithmic_ev_parameter() {
+        let mut props = fg_props::Tree::new();
+        assert_eq!(exposure_ev(&props), 0.0);
+        props.set(EXPOSURE_EV_PATH, fg_props::PropValue::Float(1.5));
+        assert_eq!(exposure_ev(&props), 1.5);
+        props.set(EXPOSURE_EV_PATH, fg_props::PropValue::Float(99.0));
+        assert_eq!(exposure_ev(&props), 8.0, "clamped");
     }
 }

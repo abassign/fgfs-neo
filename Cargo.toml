@@ -4,6 +4,8 @@ members = [
     "crates/fgviewer",
     "crates/fg-scene",
     "crates/fg-assets",
+    "crates/fg-navdata",
+    "crates/fg-route",
     "crates/fg-render",
     "crates/fg-sim",
     "crates/fg-launcher",

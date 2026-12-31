@@ -19,7 +19,9 @@ allowed() {
         fg-ac3d)     echo "fg-scene" ;;
         fg-scenery)  echo "fg-scene" ;;
         fg-aircraft) echo "fg-scene fg-fgdata fg-props fg-ac3d fg-scenery" ;;
-        fg-assets)   echo "fg-scene fg-nasal fg-props" ;; # split in S4
+        fg-navdata)  echo "" ;;
+        fg-route)    echo "fg-navdata fg-props" ;;
+        fg-assets)   echo "fg-scene fg-nasal fg-props fg-navdata" ;; # split in S4
         fg-sim)      echo "fg-props" ;;
         fg-render)   echo "fg-scene" ;;
         fgviewer)    echo "*" ;;
