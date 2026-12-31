@@ -141,10 +141,40 @@ pub(crate) fn api_command(
 ) -> String {
     if verb == "views" {
         let Some(command) = parts.next() else {
-            return "error: use views enabled <n,n,…>".into();
+            return "error: use views enabled <n,n,…> | views reload".into();
         };
+        if command == "reload" {
+            // Re-read `/sim/view[n]` after the launcher edited a view's config
+            // (FOV/offsets/pitch): the camera of the active view follows.
+            let Some(scene) = scene.as_mut() else {
+                return "error: no model".into();
+            };
+            let mut views = fg_assets::views::parse(&scene.props);
+            if scene.ufo.is_some() && scene.has_aircraft {
+                fg_assets::views::append_ufo_views(&mut views);
+            }
+            let current = scene.view.as_ref().map(|v| v.number);
+            scene.views = views;
+            if let Some(number) = current
+                && let Some(spec) = scene.views.iter().find(|v| v.number == number).cloned()
+            {
+                fg_assets::views::apply(&spec, &mut scene.props);
+                *zoom = 1.0;
+                *yaw = 0.0;
+                *pitch = 0.0;
+                log::info!(
+                    "vista {} «{}» ricaricata: fov={:.1}° offset={:?}",
+                    spec.number,
+                    spec.name,
+                    spec.fov_deg,
+                    spec.offset
+                );
+                scene.view = Some(spec);
+            }
+            return "ok".into();
+        }
         if command != "enabled" {
-            return "error: use views enabled <n,n,…>".into();
+            return "error: use views enabled <n,n,…> | views reload".into();
         }
         let list = parts.next().unwrap_or("-");
         *enabled = if list == "-" || list.is_empty() {

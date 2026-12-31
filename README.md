@@ -381,11 +381,12 @@ L'**UFO** è un punto di vista libero (non un aereo): si muove come l'UFO di
 FlightGear (controlli smorzati, geodesica WGS84, passo fisso 120 Hz), parte da
 fermo e **non scende mai sotto il terreno**. Si può usare da solo (voce `UFO` in
 lista, oppure `--ufo`) **oppure con un aereo selezionato**, spuntando *vista
-UFO* nella card *Camera e output*: l'aereo si carica normalmente e la vista 0
-parte 12 m dietro e 3 m sopra di esso; la vista 1 è l'orbita esterna attorno
-all'aereo (trascina col tasto destro per girarlo). In modalità combinata i
-comandi dell'UFO sono separati (`/sim/model/ufo/controls/*`) e non pilotano
-l'aereo. Tastiera: W/S avanti/indietro, **R/F o Home/End su/giù**, **A/D
+UFO* nella card *Camera e output*: l'aereo si carica normalmente e le **sue**
+viste restano quelle dell'aereo (la vista 0 è il pilota; CTRL-V vi ritorna);
+i due punti di vista dell'UFO sono in coda come viste **900** (dall'UFO) e
+**901** (orbita esterna attorno all'aereo, trascina col tasto destro). In
+modalità combinata i comandi dell'UFO sono separati
+(`/sim/model/ufo/controls/*`) e non pilotano l'aereo. Tastiera: W/S avanti/indietro, **R/F o Home/End su/giù**, **A/D
 laterale**, frecce (rollio/beccheggio), Z/X (timone), PageUp/PageDown
 (motore), B (retromarcia).
 

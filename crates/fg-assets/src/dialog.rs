@@ -47,6 +47,10 @@ pub struct Widget {
     pub value: Option<String>,
     /// `<selection><value>…</value></selection>` of a combo/list.
     pub options: Vec<String>,
+    /// `<enable>` predicate (greyed out when false, as PUI does).
+    pub enable_cond: Option<crate::anim::Cond>,
+    /// `<visible>` predicate (hidden when false).
+    pub visible_cond: Option<crate::anim::Cond>,
 }
 
 /// A parsed dialog.
@@ -58,6 +62,10 @@ pub struct Dialog {
     pub width: Option<i64>,
     pub modal: Option<bool>,
     pub children: Vec<Widget>,
+    /// `<nasal><open>` script (run by the caller when the dialog opens).
+    pub open_script: Option<String>,
+    /// `<nasal><close>` script.
+    pub close_script: Option<String>,
 }
 
 impl Dialog {
@@ -97,6 +105,8 @@ impl Dialog {
             width: direct_text(root, "width").and_then(|w| w.parse().ok()),
             modal: direct_text(root, "modal").map(|m| m.eq_ignore_ascii_case("true")),
             children: Vec::new(),
+            open_script: nasal_script(root, "open"),
+            close_script: nasal_script(root, "close"),
         };
         for child in root.children().filter(Node::is_element) {
             if let Some(widget) = parse_widget(child, "dialog", tree) {
@@ -164,6 +174,18 @@ fn parse_widget(node: Node<'_, '_>, parent: &str, tree: Option<&Tree>) -> Option
         .filter_map(|n| n.text().map(|t| t.trim().to_string()))
         .filter(|t| !t.is_empty())
         .collect();
+    let rule = |tag: &str| -> Option<crate::anim::Cond> {
+        let child = node.children().find(|n| {
+            n.is_element()
+                && (n.tag_name().name() == tag
+                    || (tag == "enable" && n.tag_name().name() == "enabled"))
+        })?;
+        if child.children().any(|n| n.is_element()) {
+            crate::anim::parse_condition_node(child)
+        } else {
+            None
+        }
+    };
     let mut widget = Widget {
         kind: tag.to_string(),
         id,
@@ -188,6 +210,8 @@ fn parse_widget(node: Node<'_, '_>, parent: &str, tree: Option<&Tree>) -> Option
         bindings,
         value,
         options,
+        enable_cond: rule("enable").or_else(|| rule("enabled")),
+        visible_cond: rule("visible"),
     };
     // Only containers hold widgets; every other child element is a parameter
     // (`<label>`, `<binding>`, `<command>`, …) and must not become a widget.
@@ -246,6 +270,20 @@ fn repair(xml: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// Text of `<nasal><open>` / `<nasal><close>` inside a dialog XML.
+fn nasal_script(root: Node<'_, '_>, which: &str) -> Option<String> {
+    let nasal = root
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("nasal"))?;
+    nasal
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name(which))
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn direct_text(node: Node<'_, '_>, tag: &str) -> Option<String> {

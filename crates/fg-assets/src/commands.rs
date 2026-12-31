@@ -19,6 +19,10 @@ pub enum Outcome {
     Done,
     /// `dialog-show`: the caller has to open the PUI dialog of that name.
     Dialog(String),
+    /// `dialog-toggle`: open it if closed, close it if open.
+    DialogToggle(String),
+    /// `dialog-close`: close the named dialog, or the active one (`None`).
+    DialogClose(Option<String>),
     /// `reset`/`reinit`: the caller decides what restarting means.
     Restart(String),
     /// A verb we do not implement (reported, never silent).
@@ -50,6 +54,11 @@ pub fn execute_with(
     nasal: Option<&mut crate::nasal_host::NasalRuntime>,
     offset: Option<f64>,
 ) -> Outcome {
+    if let Some(cond) = &binding.condition
+        && !crate::anim::eval(cond, tree)
+    {
+        return Outcome::Done;
+    }
     match binding.command.as_str() {
         "property-assign" => {
             let Some(path) = binding.arg("property") else {
@@ -163,6 +172,14 @@ pub fn execute_with(
             Some(name) => Outcome::Dialog(name.to_string()),
             None => Outcome::Unsupported("dialog-show senza <dialog-name>".into()),
         },
+        "dialog-toggle" => match binding.arg("dialog-name") {
+            Some(name) => Outcome::DialogToggle(name.to_string()),
+            None => Outcome::Unsupported("dialog-toggle senza <dialog-name>".into()),
+        },
+        "dialog-close" => Outcome::DialogClose(binding.arg("dialog-name").map(str::to_string)),
+        // Our widgets write the property as they change (`/api/prop`), so the
+        // PUI apply/update verbs have nothing left to do.
+        "dialog-apply" | "dialog-update" => Outcome::Done,
         "reset" | "reinit" => Outcome::Restart(binding.command.clone()),
         other => Outcome::Unsupported(other.to_string()),
     }
@@ -184,6 +201,12 @@ pub fn execute_with_runtime_offset(
     runtime: &mut crate::nasal_host::NasalRuntime,
     offset: Option<f64>,
 ) -> Outcome {
+    if let Some(cond) = &binding.condition {
+        let ok = runtime.tree_mut(|tree| crate::anim::eval(cond, tree));
+        if !ok {
+            return Outcome::Done;
+        }
+    }
     match binding.command.as_str() {
         "property-assign" | "property-toggle" | "property-adjust" | "property-cycle" => {
             let outcome = runtime.tree_mut(|tree| execute_with(binding, tree, None, offset));
@@ -320,6 +343,7 @@ mod tests {
                 .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
                 .collect(),
             values_list: Vec::new(),
+            condition: None,
         }
     }
 

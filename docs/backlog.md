@@ -112,6 +112,31 @@ legacy:
 Verifica: `scripts/lights-check.sh` (14 luci accese, pannello a 34), render
 notturno con `external-landig-light-sx`/taxi accesi (fascio sulla pista).
 
+**Vista UFO non sovrascrive più le viste dell'aereo (C246)** — con la spunta
+*vista UFO* attiva (`--ufo` + `--aircraft`, la memoria del launcher la teneva
+accesa) il renderer sostituiva `/sim/view[n]` con le due viste integrate
+dell'UFO: la vista 0 diventava l'UFO, CTRL-V tornava all'UFO e la tab View
+(che legge l'XML dell'aereo) sembrava scollegata. Ora in modalità combinata le
+viste restano quelle dell'aereo (0 = pilota, CTRL-V compreso) e i due punti di
+vista dell'UFO sono accodati come 900 (dall'UFO) e 901 (orbita esterna), anche
+nella lista della tab View quando la spunta è attiva (`GET /api/views?ufo=1`).
+`views reload` li riaggiunge. Verificato: c172p `--ufo --view 0` → `vista 0
+«»`, 7 viste (0,100..103,900,901); `--view 900` → «UFO · UFO»; G91 idem (20
+viste). 
+
+**Viste modificabili dalla tab View (C245)** — le celle FOV, offset x/y/z,
+pitch e heading della tabella View sono ora campi numerici: ogni modifica è
+salvata per aereo in `view-profiles.json` (`edits`, percorso proprietà →
+valore), mostrata subito in `GET /api/views` (applicata al tree prima del parse)
+e passata al render successivo come `--prop` (`views::merged_overrides`). Sul
+viewer in esecuzione `POST /api/views` manda `set <path> <value>` e il nuovo
+comando di controllo `views reload` (`view_camera::api_command`), che rilegge
+`/sim/view[n]` e riapplica la vista attiva («vista N ricaricata: fov=…»);
+«Ripristina viste» azzera gli edit e rimanda i valori XML. Funziona anche per la
+vista pilota senza nome (`/sim/view` di c172p, non `/sim/view[0]`). Verificato:
+c172p vista 0 FOV 73.6→60 e x −0.21→0.42, reload live ok, reset torna ai valori
+del file.
+
 **Zoom cancellato dal fov della vista (C204)** — `CTRL+rotellina` aggiornava
 `view_zoom` e `aircraft_camera` costruiva il fov `base / zoom`, ma subito dopo
 `window.rs` riapplicava `/sim/current-view/field-of-view` (il fov base della

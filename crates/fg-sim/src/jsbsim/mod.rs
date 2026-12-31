@@ -63,7 +63,9 @@ mod stream;
 pub(crate) mod test_support;
 
 pub use config::{Config, Initial, classes_path_for, paths_path_for};
-pub use discovery::{declared_properties, engine_count, model_xml_for, referenced_paths};
+pub use discovery::{
+    declared_properties, engine_count, model_xml_for, output_properties, referenced_paths,
+};
 pub use mirror::{
     ENGINE_MIRROR, engine_mirror_seeds, engine_mirror_target, engine_mirror_value,
     engine_source_paths,

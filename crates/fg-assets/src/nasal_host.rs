@@ -2550,6 +2550,15 @@ const GLOBAL_LIBRARY: &[LibraryFile] = &[
         src: include_str!("../../../assets/nasal/modules.nas"),
         module: Some("modules"),
     },
+    // `controls.nas`: the aircraft scripts' `controls` namespace (trim, brakes,
+    // throttle; MiG-15bis `controls.trigger` at load). Without it the whole
+    // aircraft script stopped before its `init_fdm` (gear properties and tyres
+    // never created, C243).
+    LibraryFile {
+        name: "controls.nas",
+        src: include_str!("../../../assets/nasal/controls.nas"),
+        module: Some("controls"),
+    },
     // `std.nas`: `std.Vector.new` is the first thing the G91's pilot assistant
     // does (`Nasal/autopilot/pilot_assistant.nas`), and with `std` missing the
     // whole file stopped at load — no assistant, so the "Set active/idle"

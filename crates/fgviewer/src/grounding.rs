@@ -27,6 +27,42 @@ use glam::{Mat4, Vec3};
 
 use fg_scene::MeshPose;
 
+/// Terrain elevation (metres ASL) under the aircraft's **footprint**, sampled
+/// from the drawn scene.
+///
+/// JSBSim's stand-alone physics has a single flat `<elevation>`: sampling only
+/// the CG point (or a 4 m disk) misses the runway when a large triangle starts
+/// at the threshold, and the aircraft settles metres below the drawn surface
+/// (MiG-15bis at LOWI 26: 575.65 m instead of 578.3 m). Five points across the
+/// model's horizontal extent, highest surface wins, so no wheel can be buried.
+pub fn terrain_elevation_under(
+    scene: &fg_scene::Scene,
+    origin_ecef: [f64; 3],
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_m: f64,
+    heading_deg: f64,
+    footprint_m: f64,
+) -> Option<f64> {
+    let anchor = fg_scene::geo::geod_to_scene64(origin_ecef, lat_deg, lon_deg, alt_m);
+    let frame = fg_scene::ground::LocalFrame::from_geod(
+        Vec3::new(anchor[0] as f32, anchor[1] as f32, anchor[2] as f32),
+        lat_deg,
+        lon_deg,
+    );
+    let r = (footprint_m * 0.5).clamp(1.0, 15.0) as f32;
+    let hdg = (heading_deg as f32).to_radians();
+    let (fx, fy) = (hdg.sin() * r, hdg.cos() * r);
+    let (rx, ry) = (hdg.cos() * r, -hdg.sin() * r);
+    let mut best: Option<f32> = None;
+    for (x, y) in [(0.0, 0.0), (fx, fy), (-fx, -fy), (rx, ry), (-rx, -ry)] {
+        if let Some(h) = fg_scene::ground::ground_height_near(scene, &frame, x, y, 1.0) {
+            best = Some(best.map_or(h, |old| old.max(h)));
+        }
+    }
+    best.map(|h| alt_m + f64::from(h))
+}
+
 /// Grounding check: distance between the lowest point of the model and the
 /// terrain right below it.
 ///

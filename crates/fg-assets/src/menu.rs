@@ -18,13 +18,16 @@ use roxmltree::Node;
 
 /// One `<binding>`: the command name plus its arguments (`<property>`,
 /// `<value>`, `<script>`, `<dialog-name>`, …) in document order.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Binding {
     pub command: String,
     pub args: Vec<(String, String)>,
     /// Every `<value>` occurrence, in document order: `property-cycle` needs the
     /// whole list, while `args` keeps only the last one.
     pub values_list: Vec<String>,
+    /// `<condition>` inside the binding (PUI dialogs): the binding runs only
+    /// when the predicate holds (`c172p` oil-level bindings, C244).
+    pub condition: Option<crate::anim::Cond>,
 }
 
 impl Binding {
@@ -49,9 +52,15 @@ impl Binding {
             .trim()
             .to_string();
         let mut values_list = Vec::new();
+        let condition = node
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("condition"))
+            .and_then(crate::anim::parse_condition_node);
         let args = node
             .children()
-            .filter(|n| n.is_element() && !n.has_tag_name("command"))
+            .filter(|n| {
+                n.is_element() && !n.has_tag_name("command") && !n.has_tag_name("condition")
+            })
             .filter_map(|n| {
                 let name = n.tag_name().name().to_string();
                 let value = n.text().unwrap_or_default().trim().to_string();
@@ -65,6 +74,7 @@ impl Binding {
             command,
             args,
             values_list,
+            condition,
         })
     }
 }
@@ -280,6 +290,7 @@ fn property_binding(tree: &Tree, path: &str) -> Option<Binding> {
         command,
         args,
         values_list: Vec::new(),
+        condition: None,
     })
 }
 

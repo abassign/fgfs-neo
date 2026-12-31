@@ -1007,11 +1007,18 @@ fn main() -> anyhow::Result<()> {
     // Viste FG (`/sim/view[n]` dall'XML dell'aereo, C80): la vista scelta viene
     // scritta in `/sim/current-view/*` **prima** di valutare le animazioni, così
     // i gate su `internal` (parti esterne, luci di cabina) si comportano come FG.
-    let views = if args.ufo {
+    // Does this run render a real aircraft (possibly alongside the UFO pointer)?
+    let real_aircraft = args.aircraft.is_some() || args.ac.is_some();
+    let mut views = if args.ufo && !real_aircraft {
         fg_assets::views::builtin_ufo_views()
     } else {
         fg_assets::views::parse(&props_tree)
     };
+    if args.ufo && real_aircraft {
+        // The UFO is a free pointer, not the aircraft's camera: its viewpoints
+        // are appended as 900/901 and view 0 stays the pilot view.
+        fg_assets::views::append_ufo_views(&mut views);
+    }
     if !views.is_empty() {
         if let Some(number) = args.view {
             props_tree.set(
@@ -1584,18 +1591,11 @@ fn main() -> anyhow::Result<()> {
         // read from the terrain mesh under the aircraft: a nominal altitude makes
         // the whole aircraft float above (or sink under) the visible surface
         // (C99).
+        let size = models.bounds.max - models.bounds.min;
+        let footprint = f64::from(size.x.max(size.y));
         let ground_alt = match origin {
             Some(o) if !terrain_scene.is_empty() => {
-                let anchor = fg_scene::geo::geod_to_scene64(o, lat, lon, alt);
-                // The terrain scene is *not* shifted: frame origin = unshifted
-                // anchor, query point (0, 0).
-                let frame = fg_scene::ground::LocalFrame::from_geod(
-                    Vec3::new(anchor[0] as f32, anchor[1] as f32, anchor[2] as f32),
-                    lat,
-                    lon,
-                );
-                fg_scene::ground::ground_height_near(&terrain_scene, &frame, 0.0, 0.0, 4.0)
-                    .map(|h| alt + f64::from(h))
+                grounding::terrain_elevation_under(&terrain_scene, o, lat, lon, alt, hdg, footprint)
             }
             _ => None,
         };
@@ -1606,7 +1606,7 @@ fn main() -> anyhow::Result<()> {
                     "FDM: ground from the drawn runway: {g:.2} m (reference {alt:.2} m, {:.2} m above the ground, gear height {rest:.2} m)",
                     alt - g
                 );
-                initial = initial.with_terrain(g);
+                initial = initial.with_terrain(g).with_rest_height(rest);
             }
             None => {
                 log::info!(
@@ -1884,8 +1884,6 @@ fn main() -> anyhow::Result<()> {
     // Window mode: winit + wgpu surface, orbit camera around the aircraft.
     // The UFO pointer's state (C222), placed at the start pose. In the window
     // the frame loop integrates it and enforces the ground clamp.
-    // Does this run render a real aircraft (possibly alongside the UFO camera)?
-    let real_aircraft = args.aircraft.is_some() || args.ac.is_some();
     let mut ufo = if args.ufo {
         let (lat, lon, alt, hdg) = placed.unwrap_or((47.258_834_77, 11.330_978_76, 584.5, 80.0));
         let (ulat, ulon, ualt) = if real_aircraft {
@@ -2289,7 +2287,7 @@ fn main() -> anyhow::Result<()> {
         let up = Vec3::new(enu.2[0] as f32, enu.2[1] as f32, enu.2[2] as f32);
         // UFO view 0 looks from the pointer; with an aircraft loaded, view 1 is
         // its external chase/orbit view.
-        let camera_model = if args.ufo && (v.number == 0 || !real_aircraft) {
+        let camera_model = if args.ufo && (!real_aircraft || v.number >= 900) {
             ufo_model
         } else {
             aircraft_model
@@ -3176,6 +3174,7 @@ fn seed_properties(
         "/sim/current-view/internal",
         "/sim/model/livery/index",
         "/bushkit",
+        "/velocities/mach",
     ];
     // Properties FlightGear always creates at startup: a stand-alone JSBSim
     // would abort on the first one a model reads (C73).
@@ -3363,6 +3362,7 @@ fn jsbsim_config(
         ("/orientation/roll-deg", initial.roll_deg),
         ("/velocities/vc-kts", initial.speed_kt.unwrap_or(0.0)),
         ("/velocities/airspeed-kt", initial.speed_kt.unwrap_or(0.0)),
+        ("/velocities/mach", 0.0),
     ] {
         match seed.iter_mut().find(|(p, _)| p == path) {
             Some(slot) => slot.1 = value,
@@ -3378,6 +3378,7 @@ fn jsbsim_config(
         initial,
         seed,
         glue_inputs: fg_sim::jsbsim::glue::sources(engines),
+        glue_aliases: declarations::jsbsim_aliases(tree),
         fdm_port: args.fdm_port,
         ctrl_port: args.ctrl_port,
         rate_hz: args.fdm_rate.max(1),

@@ -1679,7 +1679,9 @@ impl App {
                         }
                         // The contact is a *tyre*: aligning on the lowest mesh of
                         // the whole aircraft would sit it on the belly.
-                        if !mesh.name.to_ascii_lowercase().contains("tire") {
+                        let n = mesh.name.to_ascii_lowercase();
+                        let wheel = n.contains("wheel") && !n.contains("well");
+                        if !n.contains("tire") && !n.contains("tyre") && !wheel {
                             continue;
                         }
                         let m = scene.aircraft_model
@@ -1723,7 +1725,10 @@ impl App {
                     // Align the model to the FDM contact: the physics decides
                     // where the wheels are, the AC3D gear may be shorter. Only
                     // near the ground, and only for sane values.
-                    if st.agl_m > 0.1 && st.agl_m < 5.0 && delta.abs() < 2.0 {
+                    // No tyre mesh matched (or a bogus zero point): never move
+                    // the model — `delta` from a missing point sank the MiG-15
+                    // (its wheels are named `…Tyre`, British spelling) forever.
+                    if lowest.is_finite() && st.agl_m > 0.1 && st.agl_m < 5.0 && delta.abs() < 2.0 {
                         self.contact_offset -= delta;
                     }
                     log::debug!(
@@ -1988,6 +1993,7 @@ impl App {
                     command: command.to_string(),
                     args,
                     values_list: Vec::new(),
+                    condition: None,
                 };
                 let Some(scene) = self.scene.as_mut() else {
                     return "error: no model".into();
@@ -2047,6 +2053,7 @@ impl App {
                     command: "nasal".to_string(),
                     args: vec![("script".to_string(), script)],
                     values_list: Vec::new(),
+                    condition: None,
                 };
                 let Some(scene) = self.scene.as_mut() else {
                     return "error: no model".into();
@@ -2203,7 +2210,7 @@ impl ApplicationHandler for App {
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let aspect = state.config.width as f32 / state.config.height as f32;
                 let camera_model = if scene.ufo.is_some()
-                    && (!scene.has_aircraft || scene.view.as_ref().is_some_and(|v| v.number == 0))
+                    && (!scene.has_aircraft || scene.view.as_ref().is_some_and(|v| v.number >= 900))
                 {
                     scene.ufo_model
                 } else {

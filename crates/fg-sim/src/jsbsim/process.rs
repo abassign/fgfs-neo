@@ -127,6 +127,18 @@ impl Jsbsim {
         if let Some(libs) = library_path(&cfg.binary) {
             command.env("LD_LIBRARY_PATH", libs);
         }
+        // JS-10: keep the CPU's IEEE traps masked, as in FlightGear's embedded
+        // JSBSim (the stand-alone binary enables FE_DIVBYZERO|FE_INVALID).
+        if let Some(shim) = super::compat::nofpe::preload(&cache_root()) {
+            let mut preload = shim.display().to_string();
+            if let Some(existing) = std::env::var_os("LD_PRELOAD")
+                && !existing.is_empty()
+            {
+                preload.push(':');
+                preload.push_str(&existing.to_string_lossy());
+            }
+            command.env("LD_PRELOAD", preload);
+        }
         // The physics dies with us (ADR 0003).
         die_with_parent(&mut command);
         let mut child = command

@@ -72,7 +72,16 @@ pub(crate) fn start_with_learning(cfg: &Config, timeout: Duration) -> anyhow::Re
                 // (looking at `root_log` missed every property and turned a
                 // learnable model into a dead FDM).
                 let log = error_log_path(&e).unwrap_or_else(|| root_log(&cfg));
-                let missing = without_our_outputs(missing_properties(&log), &cfg.stream_paths);
+                let mut missing = without_our_outputs(missing_properties(&log), &cfg.stream_paths);
+                // The property that aborted `RunIC()` is never one of our output
+                // requests: keep it even when the same name is also streamed
+                // (MiG-15bis `/velocities/mach` was read by a table and asked in
+                // the CSV output, and filtering both dropped the real blocker).
+                if let Some(fatal) = fatal_property(&log)
+                    && !missing.contains(&fatal)
+                {
+                    missing.push(fatal);
+                }
                 let Some(property) = missing.last().cloned() else {
                     return Err(e);
                 };
@@ -119,16 +128,29 @@ pub(crate) fn start_with_learning(cfg: &Config, timeout: Duration) -> anyhow::Re
                         "FDM: il modello chiede {property} (che FG crea): lo passo come default e riprovo"
                     );
                 }
-                merge_seeds(
-                    &mut cfg.seed,
-                    missing
-                        .into_iter()
-                        .map(|path| {
-                            let value = default_seed(&path);
-                            (path, value)
-                        })
-                        .collect(),
-                );
+                // A missing name can be relative to JSBSim's root (the model's
+                // own `aero/h-b_mac`) or an FG-side absolute path: seed every
+                // spelling JSBSim might look up, so the retry actually satisfies
+                // the lookup instead of failing on the same property again.
+                let mut seeds: Vec<(String, f64)> = Vec::new();
+                for path in missing {
+                    let value = default_seed(&path);
+                    let mut variants = vec![path.clone()];
+                    if let Some(rel) = path.strip_prefix('/') {
+                        if !rel.starts_with("fdm/jsbsim/")
+                            && !rel.starts_with("controls/")
+                            && !rel.starts_with("sim/")
+                            && !rel.starts_with("position/")
+                            && !rel.starts_with("orientation/")
+                        {
+                            variants.push(format!("/fdm/jsbsim/{rel}"));
+                        }
+                    }
+                    for v in variants {
+                        seeds.push((v, value));
+                    }
+                }
+                merge_seeds(&mut cfg.seed, seeds);
                 if learn > 1 {
                     log::debug!("FDM: {learn} proprietà mancanti imparate in questo giro");
                 }
@@ -250,10 +272,13 @@ fn missing_properties(log: &Path) -> Vec<String> {
     let tail = &text[start..];
     let mut out: Vec<String> = Vec::new();
     for line in tail.lines() {
+        // `No property by the name … has been defined` is an `<output>` list
+        // validation warning (JS-02/C158), not a missing node: the property the
+        // model actually reads is reported by `RunIC()` and parsed by
+        // `fatal_property`.
         for (marker, suffix) in [
             ("No node found for ", ""),
             ("The property ", " does not exist"),
-            ("No property by the name ", " has been defined"),
         ] {
             let Some(rest) = line.split(marker).nth(1) else {
                 continue;
@@ -267,6 +292,26 @@ fn missing_properties(log: &Path) -> Vec<String> {
         }
     }
     out.truncate(2000);
+    out
+}
+
+/// The property whose missing lookup aborted `RunIC()` ("The property X does
+/// not exist"), last one in the log.
+fn fatal_property(log: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(log).ok()?;
+    let start = text.len().saturating_sub(256 * 1024);
+    let start = (start..text.len())
+        .find(|at| text.is_char_boundary(*at))
+        .unwrap_or(0);
+    let mut out = None;
+    for line in text[start..].lines() {
+        let Some(rest) = line.split("The property ").nth(1) else {
+            continue;
+        };
+        if let Some(path) = normalize_property(rest, " does not exist") {
+            out = Some(path);
+        }
+    }
     out
 }
 
@@ -297,6 +342,26 @@ fn normalize_property(rest: &str, suffix: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::jsbsim::test_support::temp_dir;
+
+    #[test]
+    fn the_fatal_property_is_kept_even_when_it_is_streamed() {
+        let dir = temp_dir("fatal-prop");
+        let log = dir.join("jsbsim.log");
+        std::fs::write(
+            &log,
+            "No node found for /velocities/mach\nFATAL ERROR\nThe message was: FGPropertyValue::GetValue() The property /velocities/mach does not exist.\n",
+        )
+        .unwrap();
+        assert_eq!(fatal_property(&log).as_deref(), Some("/velocities/mach"));
+        // The output-validation sentence is not a missing property.
+        std::fs::write(
+            &log,
+            "  No property by the name tanks/attached_1 has been defined. This property will \n",
+        )
+        .unwrap();
+        assert!(missing_properties(&log).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reads_the_missing_property_from_the_log() {

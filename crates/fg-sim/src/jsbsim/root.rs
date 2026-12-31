@@ -87,16 +87,32 @@ pub fn prepare_root(cfg: &Config) -> anyhow::Result<PathBuf> {
 
     // Aircraft folder: symlink every entry, then the model XML under the name
     // JSBSim loads. Directories (Systems/, Engine/, …) are symlinked whole.
+    // **Never** symlink the model copy's own name: when the model file is
+    // `<name>.xml` (MiG-15bis), writing the copy would follow the symlink and
+    // overwrite the aircraft's XML in the user's folder (source of truth is
+    // never written, contract).
+    let model_copy = aircraft.join(format!("{}.xml", cfg.aircraft_name));
     if let Ok(entries) = std::fs::read_dir(&cfg.aircraft_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let target = aircraft.join(&name);
+            if target == model_copy {
+                continue;
+            }
             if !target.exists() {
                 symlink(&entry.path(), &target)?;
             }
         }
     }
-    let model_copy = aircraft.join(format!("{}.xml", cfg.aircraft_name));
+    // Defensive: a leftover file/symlink at the copy path must not redirect the
+    // write (a previous root layout could have created it).
+    match std::fs::symlink_metadata(&model_copy) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => {
+            std::fs::remove_file(&model_copy)
+                .with_context(|| format!("rimozione {}", model_copy.display()))?;
+        }
+        _ => {}
+    }
     let xml = std::fs::read_to_string(&cfg.model_xml)
         .with_context(|| format!("lettura {}", cfg.model_xml.display()))?;
     std::fs::write(&model_copy, with_inputs_and_outputs(&xml, cfg))
@@ -120,7 +136,7 @@ pub fn prepare_root(cfg: &Config) -> anyhow::Result<PathBuf> {
     // create it, at load, before the outputs are set up.
     std::fs::write(
         root.join("systems/renderer-glue.xml"),
-        glue_system(&cfg.glue_inputs),
+        glue_system(&cfg.glue_inputs, &cfg.glue_aliases),
     )?;
     std::fs::write(root.join("init.xml"), init_xml(&cfg.initial))?;
     Ok(root)
@@ -210,13 +226,21 @@ fn with_inputs_and_outputs(xml: &str, cfg: &Config) -> String {
 /// The `<system>` that creates the glue's input nodes, with FG's defaults (0).
 /// The names keep the leading `/`: that is the node the aircraft's systems write
 /// (FG's own tree), not the `/fdm/jsbsim/…` one a relative name would reach.
-fn glue_system(properties: &[String]) -> String {
+fn glue_system(properties: &[String], aliases: &[(String, String)]) -> String {
     let mut out = String::from(
         "<?xml version=\"1.0\"?>\n<!-- renderer 2026: the nodes FlightGear creates for the aircraft (C169) -->\n<system name=\"renderer-glue\">\n",
     );
     for property in properties {
         out.push_str(&format!(
             "  <property value=\"0.0\">{property}</property>\n"
+        ));
+    }
+    // FG aliases: copy the target into the alias node every step, so a model
+    // that reads the alias (`aero/h-b_mac`) sees the same value FG gives it.
+    for (i, (source, alias)) in aliases.iter().enumerate() {
+        out.push_str(&format!("  <property value=\"0.0\">{alias}</property>\n"));
+        out.push_str(&format!(
+            "  <channel name=\"renderer-alias-{i}\">\n    <fcs_function name=\"renderer/alias-{i}\">\n      <function>\n        <product>\n          <property>{source}</property>\n          <value>1.0</value>\n        </product>\n      </function>\n      <output>{alias}</output>\n    </fcs_function>\n  </channel>\n"
         ));
     }
     out.push_str("</system>\n");
@@ -230,6 +254,44 @@ mod tests {
     use crate::jsbsim::test_support::temp_dir;
 
     #[test]
+    fn the_model_copy_never_overwrites_the_aircraft_model() {
+        // The model file is `<name>.xml` itself (MiG-15bis): the scratch root
+        // used to symlink it and then write the copy through the symlink,
+        // mutating the aircraft folder at every run.
+        let dir = temp_dir("model-copy");
+        let aircraft = dir.join("AC");
+        std::fs::create_dir_all(&aircraft).unwrap();
+        let source = aircraft.join("AC.xml");
+        let original = "<fdm_config name=\"AC\">\n  <flight_control name=\"f\"/>\n</fdm_config>\n";
+        std::fs::write(&source, original).unwrap();
+        let cfg = Config {
+            binary: PathBuf::from("/bin/true"),
+            fgdata: dir.join("fgdata"),
+            aircraft_dir: aircraft.clone(),
+            aircraft_name: "AC".into(),
+            model_xml: source.clone(),
+            initial: Initial::parked(47.0, 11.0, 500.0, 80.0),
+            seed: Vec::new(),
+            glue_inputs: Vec::new(),
+            glue_aliases: Vec::new(),
+            fdm_port: 5510,
+            ctrl_port: 5511,
+            rate_hz: 128,
+            integration_hz: 256,
+            stream_port: 5513,
+            stream_paths: Vec::new(),
+            streams: Vec::new(),
+        };
+        let root = prepare_root(&cfg).unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+        let copy = root.join("aircraft/AC/AC.xml");
+        let meta = std::fs::symlink_metadata(&copy).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert!(std::fs::read_to_string(&copy).unwrap().contains("<input"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn io_elements_go_inside_the_fdm_config() {
         let cfg = Config {
             binary: PathBuf::from("/bin/true"),
@@ -240,6 +302,7 @@ mod tests {
             initial: Initial::parked(47.0, 11.0, 500.0, 80.0),
             seed: Vec::new(),
             glue_inputs: Vec::new(),
+            glue_aliases: Vec::new(),
             fdm_port: 5510,
             ctrl_port: 5511,
             rate_hz: 128,
@@ -287,6 +350,7 @@ mod tests {
             initial: Initial::parked(47.0, 11.0, 500.0, 80.0),
             seed: Vec::new(),
             glue_inputs: Vec::new(),
+            glue_aliases: Vec::new(),
             fdm_port: 6610,
             ctrl_port: 6611,
             rate_hz: 128,

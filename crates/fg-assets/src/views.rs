@@ -16,6 +16,9 @@ use fg_props::Tree;
 #[derive(Clone, Debug, Default)]
 pub struct ViewSpec {
     pub number: i32,
+    /// Property path of the view node (`/sim/view` for an aircraft's unnamed
+    /// first view, `/sim/view[n]` otherwise): the path view edits write to.
+    pub node: String,
     pub name: String,
     /// `lookfrom` (occhio nel modello) è il caso delle viste interne.
     pub kind: String,
@@ -90,6 +93,20 @@ pub fn builtin_ufo_views() -> Vec<ViewSpec> {
     ]
 }
 
+/// Combined mode (aircraft + UFO pointer): keep the aircraft's views and append
+/// the UFO's two viewpoints as extra views `900`/`901`, so the pilot view 0 and
+/// every aircraft view stay reachable (before, `--ufo` replaced the aircraft's
+/// list and view 0 became the UFO camera).
+pub fn append_ufo_views(views: &mut Vec<ViewSpec>) {
+    for mut v in builtin_ufo_views() {
+        v.number += 900;
+        v.name = format!("UFO · {}", v.name);
+        v.node.clear();
+        views.push(v);
+    }
+    views.sort_by_key(|v| v.number);
+}
+
 /// Tutte le viste dichiarate dall'aereo, ordinate per `n`.
 pub fn parse(tree: &Tree) -> Vec<ViewSpec> {
     let Some(sim) = tree.get_node("/sim") else {
@@ -111,6 +128,7 @@ pub fn parse(tree: &Tree) -> Vec<ViewSpec> {
         };
         out.push(ViewSpec {
             number,
+            node: base.clone(),
             name: text("name").unwrap_or_default(),
             kind: text("type").unwrap_or_else(|| "lookat".to_string()),
             internal: tree.get_bool(&format!("{base}/internal"), false),

@@ -36,6 +36,10 @@ pub struct Declarations {
     /// The FG-side roots the model **reads** (`/controls`, `/gear`, …): writes
     /// there have to travel to the FDM child process (C162).
     pub roots: Vec<String>,
+    /// Nodes the model names only in its `<output>` lists: JSBSim does not create
+    /// them, but its systems read them (MiG-15bis `fcs/flap-torn`). Created in
+    /// the tree only when absent, so the aircraft defaults are never overwritten.
+    pub outputs: Vec<String>,
 }
 
 /// Read the declarations of the aircraft's JSBSim model. Never starts anything.
@@ -61,6 +65,7 @@ pub fn scan(
     let values: BTreeMap<String, f64> = fg_sim::jsbsim::declared_properties(&model, &systems)
         .into_iter()
         .collect();
+    let outputs = fg_sim::jsbsim::output_properties(&model, &systems);
     let engines = fg_sim::jsbsim::engine_count(&model, &systems);
     let roots = fg_sim::jsbsim::referenced_paths(&model, &systems);
     if !roots.is_empty() {
@@ -88,6 +93,7 @@ pub fn scan(
         values,
         engines,
         roots,
+        outputs,
     }
 }
 
@@ -96,6 +102,34 @@ pub fn seed(tree: &mut Tree, decl: &Declarations) {
     for (path, value) in &decl.values {
         tree.set(path, PropValue::Float(*value));
     }
+    // `<output>`-only nodes: JSBSim does not create them, but its systems read
+    // them. Only when missing, so the `-set.xml` default (`serviceable = 1`)
+    // stays in charge and is what gets seeded into the FDM.
+    for path in &decl.outputs {
+        if tree.get(path).is_none() {
+            tree.set(path, PropValue::Float(0.0));
+        }
+    }
+}
+
+/// FG aliases under `/fdm/jsbsim/…` as `(source, target)` relative JSBSim
+/// names: the aircraft's `-set.xml` aliases one FDM node onto another
+/// (`<h-b_mac alias="/fdm/jsbsim/aero/h_b-mac-ft">`), and a stand-alone JSBSim
+/// does not know FG aliases. A copy is added to `renderer-glue`.
+pub fn jsbsim_aliases(tree: &Tree) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (path, target) in tree.aliases() {
+        let Some(alias) = path.strip_prefix("/fdm/jsbsim/") else {
+            continue;
+        };
+        let Some(source) = target.strip_prefix("/fdm/jsbsim/") else {
+            continue;
+        };
+        if !alias.is_empty() && !source.is_empty() && alias != source {
+            out.push((source.to_string(), alias.to_string()));
+        }
+    }
+    out
 }
 
 /// The aircraft's state **before the FDM says anything**: FG publishes its own
@@ -134,6 +168,9 @@ pub fn fg_state(
         .into_iter()
         .map(|(path, value)| (path, PropValue::Float(value)))
         .collect();
+    // FG initialises this at options parsing (`Main/options.cxx`); the aircraft
+    // JSBSim models read it with an absolute path (`/velocities/mach`).
+    props.push(("/velocities/mach".to_string(), PropValue::Float(0.0)));
     props.push(("/accelerations/pilot-g".to_string(), PropValue::Float(1.0)));
     props.push((
         "/accelerations/pilot-gdamped".to_string(),

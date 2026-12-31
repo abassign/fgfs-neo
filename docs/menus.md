@@ -50,7 +50,8 @@ Verbi implementati (nomi FG, semantica FG):
 | `property-toggle` | inverte un bool |
 | `property-adjust` | `valore += <step>` |
 | `nasal` | esegue `<script>` nel runtime Nasal dell'aereo |
-| `dialog-show` | restituisce `Dialog(<dialog-name>)`: il chiamante apre il dialogo |
+| `dialog-show`, `dialog-toggle`, `dialog-close` | restituiscono `Dialog`/`DialogToggle`/`DialogClose`: il launcher risolve `<dialog-name>` nel catalogo FG e apre/chiude il pannello |
+| `dialog-apply`, `dialog-update` | `Done`: i widget scrivono già la proprietà a ogni modifica (`/api/prop`) |
 | `reset`, `reinit` | restituisce `Restart(...)`: il chiamante decide cosa riavviare |
 | altri | `Unsupported("<verbo>")`, sempre loggato (mai silenzioso) |
 
@@ -59,6 +60,27 @@ proprietà che i suoi script ascoltano, quindi la regia dell'aereo funziona come
 in FG. Il runtime Nasal non è `Send`: la richiesta HTTP ricostruisce il runtime,
 riapplica gli override accumulati, esegue la binding e salva le proprietà
 cambiate (che il renderer riceve come `--props-file`/`--prop`).
+
+## Catalogo dei dialoghi (regola di FG)
+
+`NewGUI::init` (`src/GUI/new_gui.cxx`) registra i dialoghi da due cartelle:
+`$FG_ROOT/gui/dialogs/*.xml` (core) e `<aircraft-dir>/gui/dialogs/*.xml`
+(dell'aereo, che sostituisce il core a parità di nome). Il nome è il tag
+`<name>` del file, **non** il nome del file: `c172p/gui/dialogs/immat.xml` →
+`registration-dialog`, `c172p-ground-equipment.xml` → `ground-operations`. Un
+file senza `<name>` non è un dialogo (`c172p-menu.xml` è un menubar include).
+Le voci `<command>dialog-show</command><dialog-name>…</dialog-name>` (MiG-15bis,
+c172p, …) aprono quei dialoghi; il G91 usa invece la vecchia via PUI (chiave di
+menù + `gui.Dialog.new` da Nasal), e i due meccanismi convivono.
+
+- `get /api/dialog` risolve per nome FG o percorso; con `open=1` esegue
+  `<nasal><open>` del dialogo nel runtime dell'aereo (c172p inizializza lì i
+  flag delle varianti), con `open=0` no (i refresh della pagina non resettano
+  ciò che l'utente ha appena scelto);
+- `<enable>` / `<visible>` dei widget e `<condition>` delle `<binding>` sono
+  predicate FG (stesso linguaggio delle animazioni), valutate sull'albero vivo;
+- i widget scrivono la proprietà e poi eseguono le proprie binding (c172p:
+  il radio «Floats» porta `bushkit=3`, `sim/model/variant=3`, gli oil dialog, …).
 
 ## Dialoghi (`crates/fg-assets/src/dialog.rs`)
 
@@ -87,5 +109,9 @@ mostrarlo in FG è la PUI, qui è il launcher.
 - [ ] parser tollerante per i 3 XML non ben formati (`G91-Help`,
       `G91-Configuration`, `G91-test`): stesse riparazioni di `tools/fg-panels`
 - [ ] tab "Menù" nella pagina del launcher (stessa API)
-- [ ] `dialog-show` dei menù di sistema (meteo, mappa, …) quando ci sarà il
-      motore dei dialoghi
+- [x] `dialog-show`/`dialog-toggle`/`dialog-close` degli aerei (MiG-15bis,
+      c172p): catalogo `gui/dialogs` + `<name>`, `<nasal><open>`, `<enable>`/
+      `<visible>`, `<condition>` delle binding; verificato su c172p `Aircraft
+      Options` (varianti Default/26"/36"/Floats/Amphibious/Snow skis)
+- [ ] `<nasal><close>` dei dialoghi (nessun aereo in prova lo usa)
+- [ ] dialoghi di sistema (`meteo`, `mappa`, …)

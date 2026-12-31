@@ -7,6 +7,7 @@ from the project's FGData:
 install/flightgear/fgdata/Nasal/string.nas
 install/flightgear/fgdata/Nasal/geo.nas
 install/flightgear/fgdata/Nasal/modules.nas
+install/flightgear/fgdata/Nasal/controls.nas
 install/flightgear/fgdata/Nasal/std.nas
 install/flightgear/fgdata/Nasal/std/hash.nas
 install/flightgear/fgdata/Nasal/std/string.nas

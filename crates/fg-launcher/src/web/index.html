@@ -537,18 +537,23 @@
     <p class="hint" id="view-page-summary">lettura viste dall'XML dell'aereo…</p>
     <div class="buttons">
       <button id="view-page-refresh" title="rileggi le viste dal file dell'aereo">Aggiorna</button>
+      <button id="view-page-reset" title="annulla le modifiche salvate per questo aereo">Ripristina viste</button>
     </div>
     <div style="overflow-x:auto">
       <table class="routetable">
         <thead><tr>
-          <th>Attiva</th><th>Mostra</th><th>N</th><th>Nome</th><th>Tipo</th><th>FOV</th><th>Offset (x, y, z m)</th>
+          <th>Attiva</th><th>Mostra</th><th>N</th><th>Nome</th><th>Tipo</th>
+          <th>FOV (°)</th><th>x (m)</th><th>y (m)</th><th>z (m)</th>
+          <th>pitch (°)</th><th>heading (°)</th>
         </tr></thead>
         <tbody id="view-page-body"></tbody>
       </table>
     </div>
     <p class="hint">Le viste sono quelle dichiarate dall'XML dell'aereo (<code>/sim/view[n]</code>).
-      Solo le viste spuntate vengono scorse con <b>V</b> (Shift+V precedente);
-      <b>CTRL+V</b> riporta sempre alla vista iniziale (pilota). La selezione è salvata per aereo.</p>
+      FOV, offset (x destra / y su / z indietro), pitch e heading si modificano
+      direttamente nella tabella: la modifica è salvata per aereo e inviata subito
+      al renderer in esecuzione. Solo le viste spuntate vengono scorse con <b>V</b>
+      (Shift+V precedente); <b>CTRL+V</b> riporta sempre alla vista iniziale (pilota).</p>
   </section>
 </main>
 </div>
@@ -1421,7 +1426,8 @@ async function loadViews() {
   $('view-list').textContent = '';
   if (!aircraft) return;
   try {
-    const r = await fetch('/api/views?aircraft=' + encodeURIComponent(aircraft));
+    const r = await fetch('/api/views?aircraft=' + encodeURIComponent(aircraft) +
+      '&ufo=' + ($('ufo').checked ? '1' : '0'));
     const data = await r.json();
     if (data.error) { $('view-hint').textContent = data.error; return; }
     for (const v of data.views || []) {
@@ -2099,14 +2105,56 @@ function openSubmenu(item) {
   drawMenu();
 }
 
+/// Chiude un dialogo per percorso/id (stringa vuota = l'ultimo aperto).
+function closeDialogEntry(key) {
+  if (!key) {
+    const last = openDialogs[openDialogs.length - 1];
+    if (!last) return;
+    openDialogs = openDialogs.filter((e) => e !== last);
+    last.card.remove();
+    return;
+  }
+  const norm = (x) => String(x || '').replace(/\\/g, '/');
+  const k = norm(key);
+  const stem = k.split('/').pop().replace(/\.xml$/i, '');
+  const hit = (e) => {
+    const p = norm(e.path);
+    return p === k || e.id === key || p.split('/').pop().replace(/\.xml$/i, '') === stem;
+  };
+  for (const e of openDialogs.filter(hit)) {
+    openDialogs = openDialogs.filter((x) => x !== e);
+    e.card.remove();
+  }
+}
+
+/// Esegue le azioni sui dialoghi chieste da una risposta (menu o widget):
+/// `dialog-show`/`dialog-toggle`/`dialog-close` di FG più i pannelli aperti dal
+/// Nasal (`r.dialogs`). `fallback` apre il pannello dichiarato dalla voce se
+/// nessuna binding ha aperto nulla (i menù PUI del G91).
+async function applyDialogActions(r, fallback) {
+  let acted = 0;
+  for (const d of r?.dialogs || []) { await showDialog(d[1], d[0]); acted++; }
+  for (const d of r?.dialog_show || []) { await showDialog(d[1], d[0]); acted++; }
+  for (const d of r?.dialog_toggle || []) {
+    const path = d[1] || d[0];
+    const norm = (x) => String(x || '').replace(/\\/g, '/');
+    const existing = openDialogs.find((e) =>
+      norm(e.path) === norm(path) || norm(e.path).endsWith('/' + norm(d[0])));
+    if (existing) closeDialogEntry(existing.path); else await showDialog(path, d[0]);
+    acted++;
+  }
+  for (const key of r?.dialog_close || []) { closeDialogEntry(key); acted++; }
+  if (!acted && fallback) { await showDialog(fallback, fallback); acted++; }
+  return acted;
+}
+
 async function invokeMenu(item) {
   // La binding dell'aereo gira comunque (è la sua regia: accensione, comandi…),
-  // poi si apre il pannello che la voce **dichiara**.
+  // poi si apre/chiude il pannello che la voce **dichiara**.
   const r = await post('/api/menu/invoke', { aircraft: $('aircraft').value, id: item.id });
   if (r && r.error) { appendLog('menù: ' + r.error); return; }
   appendLog('menù: ' + (r.label || '') + ' → ' + ((r.outcomes || []).join(', ')));
-  for (const d of r.dialogs || []) await showDialog(d[1], d[0]);
-  if (item.panel) await showDialog(item.panel, item.label);
+  await applyDialogActions(r, item.panel);
   drawMenu({ keepSidebar: true, quiet: true });
   loadProps(true);
 }
@@ -2215,7 +2263,8 @@ async function showDialog(path, id, reuse) {
   }
   try {
     const r = await fetch('/api/dialog?aircraft=' + encodeURIComponent($('aircraft').value) +
-                          '&path=' + encodeURIComponent(path));
+                          '&path=' + encodeURIComponent(path) +
+                          '&open=' + (reuse ? '0' : '1'));
     const d = await r.json();
     if (d.error) { appendLog('dialogo: ' + d.error); return; }
     const card = reuse || document.createElement('div');
@@ -2249,6 +2298,8 @@ async function showDialog(path, id, reuse) {
 }
 
 function dialogWidget(w, path) {
+  if (w.visible === false) return document.createElement('span');
+  const disabled = w.enabled === false;
   const hint = (el) => {
     // The property is a *hint*, not a label: tooltip only (see the maintainer's
     // note - paths everywhere in the panel were noise).
@@ -2257,13 +2308,18 @@ function dialogWidget(w, path) {
   };
   const setProp = async (value) => {
     await post('/api/prop', { aircraft: $('aircraft').value, path: w.property, value });
+    // PUI fires the widget's bindings on change too (c172p radio buttons pick
+    // the variant in Nasal; `dialog-apply` is a no-op for us).
+    const r = await post('/api/dialog/invoke', {
+      aircraft: $('aircraft').value, path, widget: w.id });
+    await applyDialogActions(r);
     await refreshDialogs();
   };
   const fire = async () => {
     const r = await post('/api/dialog/invoke', {
       aircraft: $('aircraft').value, path, widget: w.id });
     appendLog('dialogo: ' + (r.label || '') + ' → ' + ((r.outcomes || []).join(', ')));
-    for (const d of r.dialogs || []) await showDialog(d[1], d[0]);
+    await applyDialogActions(r);
     await refreshDialogs();
   };
   // Group/frame: a container with a PUI layout. `table` uses the row/col of
@@ -2303,7 +2359,7 @@ function dialogWidget(w, path) {
   if (w.kind === 'button') {
     const b = document.createElement('button');
     b.textContent = w.label || (w.key ? '[' + w.key + ']' : 'ok');
-    if (!(w.bindings || []).length) b.disabled = true;
+    if (disabled || !(w.bindings || []).length) b.disabled = true;
     b.onclick = fire;
     return b;
   }
@@ -2314,6 +2370,7 @@ function dialogWidget(w, path) {
     const inp = document.createElement('input');
     inp.type = 'text';
     inp.value = w.value ?? '';
+    inp.disabled = disabled;
     if (w.property) inp.dataset.prop = w.property;
     inp.onchange = async () => { await setProp(inp.value); };
     inp.onkeydown = (e) => { if (e.key === 'Enter') inp.blur(); };
@@ -2328,6 +2385,7 @@ function dialogWidget(w, path) {
     const inp = document.createElement('input');
     inp.type = w.kind === 'radio' ? 'radio' : 'checkbox';
     inp.checked = (w.value ?? 'false') === 'true';
+    inp.disabled = disabled;
     if (w.property) inp.dataset.prop = w.property;
     inp.onchange = async () => { await setProp(inp.checked ? 'true' : 'false'); };
     wrap.appendChild(inp);
@@ -2347,6 +2405,7 @@ function dialogWidget(w, path) {
       if (opt === w.value) o.selected = true;
       sel.appendChild(o);
     }
+    sel.disabled = disabled;
     if (w.property) sel.dataset.prop = w.property;
     sel.onchange = async () => { await setProp(sel.value); };
     wrap.appendChild(sel);
@@ -2361,6 +2420,7 @@ function dialogWidget(w, path) {
     inp.max = w.max ?? 1;
     inp.step = w.step ?? 0.01;
     inp.value = w.value ?? 0;
+    inp.disabled = disabled;
     if (w.property) inp.dataset.prop = w.property;
     inp.oninput = () => { inp.dataset.v = inp.value; };
     inp.onchange = async () => { await setProp(inp.value); };
@@ -2734,7 +2794,8 @@ async function loadViewManager() {
   }
   let data;
   try {
-    data = await getJSON('/api/views?aircraft=' + encodeURIComponent(aircraft));
+    data = await getJSON('/api/views?aircraft=' + encodeURIComponent(aircraft) +
+      '&ufo=' + ($('ufo').checked ? '1' : '0'));
   } catch (e) {
     summary.textContent = 'launcher non raggiungibile';
     return;
@@ -2787,16 +2848,58 @@ async function loadViewManager() {
     cell(String(v.number));
     cell(v.name || (v.internal ? 'cabina' : 'esterna'));
     cell((v.internal ? 'interna' : 'esterna') + (v.from_model ? ' (from-model)' : ''));
-    cell(Math.round(v.fov_deg) + '°');
-    cell((v.offset || []).map((x) => Number(x).toFixed(2)).join(', '));
+    // Editable view values: written to the view's own /sim/view…/config node,
+    // saved per aircraft in view-profiles.json and pushed to the live renderer.
+    const editCell = (value, suffix, step) => {
+      const td = document.createElement('td');
+      if (!v.path) { td.textContent = value == null ? '—' : String(value); return td; }
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.step = step;
+      inp.style.width = '5.2rem';
+      inp.value = value == null ? '' : String(Math.round(Number(value) * 1000) / 1000);
+      inp.onchange = async () => {
+        const text = inp.value.trim();
+        if (text === '' || !Number.isFinite(Number(text))) return;
+        const path = v.path + '/config/' + suffix;
+        try {
+          const res = await post('/api/views', { aircraft, edits: { [path]: text } });
+          summary.textContent = `${views.length} viste · ${active} attive per V` +
+            ` · vista ${v.number} ${suffix} = ${text}` +
+            (res.live ? ' · applicato al renderer' : ' · salvato (renderer non in esecuzione)');
+          await loadViewManager();
+        } catch (e) {
+          summary.textContent = 'modifica vista non salvata';
+        }
+      };
+      td.appendChild(inp);
+      return td;
+    };
+    const off = v.offset || [0, 0, 0];
+    tr.appendChild(editCell(v.fov_deg, 'default-field-of-view-deg', 0.5));
+    tr.appendChild(editCell(off[0], 'x-offset-m', 0.01));
+    tr.appendChild(editCell(off[1], 'y-offset-m', 0.01));
+    tr.appendChild(editCell(off[2], 'z-offset-m', 0.01));
+    tr.appendChild(editCell(v.pitch_offset_deg ?? 0, 'pitch-offset-deg', 0.5));
+    tr.appendChild(editCell(v.heading_offset_deg ?? 0, 'heading-offset-deg', 0.5));
     body.appendChild(tr);
   }
   const active = views.filter((v) => v.enabled).length;
+  const nEdits = Object.keys(data.edits || {}).length;
   summary.textContent = `${views.length} viste · ${active} attive per V` +
+    (nEdits ? ` · ${nEdits} modifiche` : '') +
     (data.current != null ? ` · vista attuale ${data.current}` : '') +
     (views.length ? '' : ' (nessuna vista nel file XML)');
 }
 $('view-page-refresh').onclick = loadViewManager;
+$('view-page-reset').onclick = async () => {
+  const aircraft = $('aircraft').value;
+  if (!aircraft) return;
+  try {
+    await post('/api/views', { aircraft, reset_edits: true });
+    await loadViewManager();
+  } catch (e) { /* si tiene la tabella */ }
+};
 
 // --- Control: dispositivi FGFS (SSE push + comandi persistenti) ----------
 let ctlVirtualBuilt = false;

@@ -27,7 +27,8 @@ pub const PRESETS: &[Preset] = &[
         name: "LOWI 26 (Innsbruck)",
         lat: 47.261_623_8,
         lon: 11.357_02,
-        alt: 584.5,
+        // Runway 26 threshold, drawn terrain (measured: 575.65 m) + gear height.
+        alt: 577.1,
         hdg: 260.0,
     },
     Preset {
@@ -35,7 +36,8 @@ pub const PRESETS: &[Preset] = &[
         name: "LOWI apron",
         lat: 47.2575,
         lon: 11.3445,
-        alt: 584.5,
+        // Apron elevation on the drawn terrain (measured: 579.71 m) + gear height.
+        alt: 581.2,
         hdg: 80.0,
     },
 ];

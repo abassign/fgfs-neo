@@ -68,7 +68,23 @@ impl Interp {
         // girano **qui**, prima di tornare al chiamante Nasal.
         let immediate = host.take_immediate_calls();
         for (f, me, args) in immediate {
-            self.call(&f, me, args)?;
+            if let Err(e) = self.call(&f, me, args) {
+                // A listener's initial callback is its own Nasal invocation: an
+                // error there is logged and must NOT abort the script that
+                // registered it. `controls.nas` died on its init listener
+                // (`/sim/mouse/flight-controls-sensitivity` = nil), so the
+                // `controls` module was never defined and every aircraft that
+                // uses it (MiG-15bis: `controls.trigger`) stopped at load.
+                let origin = match &f {
+                    Value::Func(func) => format!("{}:{}", func.def.src, func.def.line),
+                    other => other.type_name().to_string(),
+                };
+                let text = match e {
+                    EvalErr::Error(err) => format!("{origin}: {}", err.render()),
+                    other => format!("{origin}: {other:?}"),
+                };
+                self.callback_errors.push(text);
+            }
         }
         // `io.include`/`io.load_nasal` chiedono di eseguire un file *subito*,
         // come in FG: gli script accodati dall'host girano prima di tornare al

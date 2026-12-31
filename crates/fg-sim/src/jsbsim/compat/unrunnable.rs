@@ -101,6 +101,7 @@ mod tests {
             initial: Initial::parked(47.0, 11.0, 500.0, 80.0),
             seed: Vec::new(),
             glue_inputs: Vec::new(),
+            glue_aliases: Vec::new(),
             fdm_port: 6610,
             ctrl_port: 6611,
             rate_hz: 128,

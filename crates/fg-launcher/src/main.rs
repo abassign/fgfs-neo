@@ -26,6 +26,7 @@ mod aircraft;
 mod airport;
 mod api_misc;
 mod control;
+mod dialogs;
 mod events;
 mod launcher_scenery;
 mod lights;
@@ -1692,19 +1693,17 @@ fn api_run(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
         }
     }
     // Override scelti nella tab "Property": valgono per questo render.
-    let overrides: Vec<(String, String)> = sh
+    let cache_over = sh
         .props
         .lock()
         .ok()
         .and_then(|g| {
-            g.as_ref().filter(|c| c.aircraft == o.aircraft).map(|c| {
-                c.overrides
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
+            g.as_ref()
+                .filter(|c| c.aircraft == o.aircraft)
+                .map(|c| c.overrides.clone())
         })
         .unwrap_or_default();
+    let overrides = views::merged_overrides(&o.aircraft, &cache_over);
     for (path, value) in &overrides {
         args.push("--prop".into());
         args.push(format!("{path}={value}"));
@@ -2232,7 +2231,7 @@ fn api_dialogs(sh: &Arc<Shared>, query: &str) -> Result<Value> {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(&file) {
-                collect_menu_table(&text, &mut by_key);
+                dialogs::collect_menu_table(&text, &mut by_key);
             }
         }
     }
@@ -2246,7 +2245,7 @@ fn api_dialogs(sh: &Arc<Shared>, query: &str) -> Result<Value> {
         let Ok(text) = std::fs::read_to_string(file) else {
             continue;
         };
-        let pairs = button_menu_keys(&text);
+        let pairs = dialogs::button_menu_keys(&text);
         let distinct = pairs
             .iter()
             .map(|(_, k)| k)
@@ -2313,83 +2312,21 @@ fn api_dialogs(sh: &Arc<Shared>, query: &str) -> Result<Value> {
         .unwrap_or_default();
         out.push(json!({ "label": label, "path": r }));
     }
+    // The aircraft's own `gui/dialogs/*.xml` (FG's NewGUI catalog: c172p,
+    // MiG-15bis): registered by `<name>`, not by file name.
+    let ac_dir = ac.dir.clone();
+    let catalog = dialogs::DialogCatalog::scan(&sh.fgdata, &ac_dir);
+    let listed: std::collections::HashSet<String> = out
+        .iter()
+        .filter_map(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for (label, path) in catalog.aircraft_dialogs(&ac_dir) {
+        if listed.contains(&path) {
+            continue;
+        }
+        out.push(json!({ "label": label, "path": path }));
+    }
     Ok(json!({ "aircraft": aircraft, "dialogs": out }))
-}
-
-fn folder_name(aircraft_dir: &std::path::Path) -> String {
-    aircraft_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("aircraft")
-        .to_string()
-}
-
-/// `dialogsMenu["Engine"] = ["sim/…/dialog", "Aircraft/…/G91-Engine.xml", nil];`
-fn collect_menu_table(text: &str, out: &mut std::collections::HashMap<String, String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while let Some(open) = text[i..].find('[') {
-        let start = i + open;
-        // `["key"]` right after the bracket, then `=` and `[ … "path.xml" … ]`
-        let rest = &text[start..];
-        if let Some(quote) = rest.find('"') {
-            let key_start = start + quote + 1;
-            if let Some(key_end) = text[key_start..].find('"') {
-                let key = &text[key_start..key_start + key_end];
-                let after = &text[key_start + key_end..];
-                if let Some(eq) = after.find("[").filter(|_| after.contains('=')) {
-                    let body = &after[eq..];
-                    if let Some(end) = body.find(']') {
-                        let body = &body[..end];
-                        if let Some(p) = body.find(".xml") {
-                            let quote_start = body[..p].rfind('"').map(|q| q + 1).unwrap_or(0);
-                            let path = body[quote_start..p + 4].trim().to_string();
-                            if !key.is_empty() && path.to_ascii_lowercase().contains("/dialogs/") {
-                                out.insert(key.to_string(), path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        i = start + 1;
-        if i >= bytes.len() {
-            break;
-        }
-    }
-}
-
-/// `(label, menu key)` of every `<button>` that does `setprop(<prop>,"key")`.
-fn button_menu_keys(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for block in text.split("<button>").skip(1) {
-        let block = block.split("</button>").next().unwrap_or(block);
-        // PUI menus label buttons with `<legend>`; dialogs sometimes `<label>`.
-        let label = ["legend", "label"]
-            .iter()
-            .find_map(|tag| {
-                let open = format!("<{tag}>");
-                let close = format!("</{tag}>");
-                let i = block.find(&open)?;
-                let rest = &block[i + open.len()..];
-                rest.find(&close).map(|j| rest[..j].trim().to_string())
-            })
-            .unwrap_or_default();
-        // The menu key: the **second** argument of a `setprop("prop","key")`.
-        let key = block.find("setprop(").and_then(|i| {
-            let rest = &block[i + 8..];
-            let second = rest.split(',').nth(1)?;
-            let start = second.find('"')? + 1;
-            let end = second[start..].find('"')?;
-            Some(second[start..start + end].to_string())
-        });
-        if let Some(key) = key {
-            if !key.is_empty() && key != "nil" {
-                out.push((label, key));
-            }
-        }
-    }
-    out
 }
 
 fn api_menu(sh: &Arc<Shared>, query: &str) -> Result<Value> {
@@ -2410,8 +2347,8 @@ fn api_menu(sh: &Arc<Shared>, query: &str) -> Result<Value> {
         .aircraft_named(&aircraft)
         .map(|a| a.dir)
         .unwrap_or_default();
-    let panels = PanelIndex::build(&dir);
-    Ok(menu_json(&bar, &tree, system_menus, &panels))
+    let panels = dialogs::PanelIndex::build(&dir);
+    Ok(dialogs::menu_json(&bar, &tree, system_menus, &panels))
 }
 
 /// The whole bar plus how many of its menus came from the system file (the rest
@@ -2447,196 +2384,6 @@ fn aircraft_tree(cache: &PropsCache) -> fg_props::Tree {
     tree
 }
 
-/// Which panel a menu entry opens, when the aircraft says so.
-///
-/// The entry's binding either writes a menu key (`property-assign` +
-/// `<value>Engine</value>`) or runs `setprop("…/menuActive","Engine")` in Nasal;
-/// the Nasal table `dialogsMenu["Engine"] = [id, path, …]` then gives the XML.
-/// An entry that writes the *command* property (`…/menu/command`) opens the
-/// **menu dialog** itself - the one that names all the others.
-struct PanelIndex {
-    by_key: std::collections::HashMap<String, String>,
-    menu_dialog: Option<String>,
-    /// Property whose value is a menu key (`…/menu/menuActive`).
-    key_property: Option<String>,
-    /// Property whose value is the menu command (`…/menu/command`).
-    command_property: Option<String>,
-}
-
-impl PanelIndex {
-    fn build(aircraft_dir: &std::path::Path) -> Self {
-        let mut by_key = std::collections::HashMap::new();
-        if let Ok(entries) = std::fs::read_dir(aircraft_dir.join("Nasal")) {
-            for file in entries.flatten().map(|e| e.path()) {
-                if let Ok(text) = std::fs::read_to_string(&file) {
-                    collect_menu_table(&text, &mut by_key);
-                }
-            }
-        }
-        // The **menu dialog** is the one that names the others: the file with the
-        // most distinct menu keys (the G91's `G91-F1Menu.xml`).
-        let mut menu_dialog: Option<String> = None;
-        let mut best = 1usize;
-        let mut key_property: Option<String> = None;
-        let mut command_property: Option<String> = None;
-        if let Ok(entries) = std::fs::read_dir(aircraft_dir.join("Dialogs")) {
-            let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-            files.sort();
-            for file in files {
-                let Ok(text) = std::fs::read_to_string(&file) else {
-                    continue;
-                };
-                let pairs = button_menu_keys(&text);
-                let distinct = pairs
-                    .iter()
-                    .map(|(_, k)| k)
-                    .collect::<std::collections::HashSet<_>>()
-                    .len();
-                if distinct > best {
-                    best = distinct;
-                    // `Aircraft/<folder>/Dialogs/<file>`
-                    menu_dialog = file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| format!("Aircraft/{}/Dialogs/{n}", folder_name(aircraft_dir)));
-                }
-                for block in text.split("setprop(").skip(1) {
-                    let Some(first) = block.split(',').next() else {
-                        continue;
-                    };
-                    if let Some(start) = first.find('"') {
-                        let rest = &first[start + 1..];
-                        if let Some(end) = rest.find('"') {
-                            let prop = rest[..end].to_string();
-                            if prop.contains("command") {
-                                command_property = Some(prop);
-                            } else if prop.contains("menu") {
-                                key_property = Some(prop);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Self {
-            by_key,
-            menu_dialog,
-            key_property,
-            command_property,
-        }
-    }
-
-    /// The panel an entry opens, if the data says so.
-    fn panel_for(&self, item: &fg_assets::menu::MenuItem) -> Option<String> {
-        for binding in &item.bindings {
-            // property-assign: `<property>…/menuActive</property><value>Engine</value>`
-            if let Some(value) = binding.arg("value") {
-                if let Some(path) = self.by_key.get(value.trim()) {
-                    return Some(path.clone());
-                }
-            }
-            // nasal: setprop("…/menuActive","Engine")
-            if let Some(script) = binding.arg("script") {
-                for chunk in script.split("setprop(").skip(1) {
-                    if let Some(end) = chunk.find(')') {
-                        let call = &chunk[..end];
-                        let args: Vec<&str> = call.split(',').collect();
-                        if args.len() >= 2 {
-                            let key = args[1]
-                                .trim()
-                                .trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace());
-                            if let Some(path) = self.by_key.get(key) {
-                                return Some(path.clone());
-                            }
-                            // Writing the *command* property opens the menu dialog.
-                            if args[0].contains("command") && key == "1" {
-                                if let Some(prop) = &self.key_property {
-                                    let _ = prop;
-                                }
-                                return self.menu_dialog.clone();
-                            }
-                        }
-                    }
-                }
-            }
-            // A property "menu/command" write of 1 opens the menu dialog.
-            if let Some(property) = binding.arg("property") {
-                if property.contains("command")
-                    && binding
-                        .arg("value")
-                        .map(|v| v.trim() == "1")
-                        .unwrap_or(false)
-                {
-                    return self.menu_dialog.clone();
-                }
-            }
-        }
-        let _ = (&self.command_property, &self.key_property);
-        None
-    }
-}
-
-fn menu_json(
-    bar: &fg_assets::menu::MenuBar,
-    tree: &fg_props::Tree,
-    system_menus: usize,
-    panels: &PanelIndex,
-) -> Value {
-    // FG menus are data with **predicates**: `<enabled>`, `<checked>` and
-    // `<visible>` may hold a `<property>`/`<equals>`/… block, evaluated while the
-    // menu is shown (the same language as the animation conditions). They are
-    // re-evaluated on every request, so the menu moves with the aircraft state.
-    let rule = |cond: &Option<fg_assets::anim::Cond>, literal: bool| -> bool {
-        cond.as_ref()
-            .map(|c| fg_assets::anim::eval(c, tree))
-            .unwrap_or(literal)
-    };
-    fn items_json(
-        items: &[fg_assets::menu::MenuItem],
-        rule: &dyn Fn(&Option<fg_assets::anim::Cond>, bool) -> bool,
-        panels: &PanelIndex,
-    ) -> Value {
-        Value::Array(
-            items
-                .iter()
-                .map(|item| {
-                    json!({
-                        "id": item.id,
-                        "label": item.label,
-                        "key": item.key,
-                        "enabled": rule(&item.enabled_cond, item.enabled),
-                        "checked": item.checked_cond.as_ref().map(|c| rule(&Some(c.clone()), false)),
-                        // The panel this entry opens (None = it opens nothing).
-                        "panel": panels.panel_for(item),
-                        "visible": item
-                            .visible_cond
-                            .as_ref()
-                            .is_none_or(|c| rule(&Some(c.clone()), true)),
-                        "bindings": item.bindings.iter().map(|b| json!({
-                            "command": b.command,
-                            "args": b.args,
-                        })).collect::<Vec<_>>(),
-                        "menu": item.submenu.as_ref().map(|m| json!({
-                            "label": m.label,
-                            "items": items_json(&m.items, rule, panels),
-                        })),
-                    })
-                })
-                .collect(),
-        )
-    }
-    json!({
-        "menus": bar.menus.iter().enumerate().map(|(index, m)| json!({
-            "name": m.name,
-            "label": m.label,
-            "enabled": m.enabled,
-            // Appended after the system bar = the aircraft's own menu(s).
-            "aircraft": index >= system_menus,
-            "items": items_json(&m.items, &rule, panels),
-        })).collect::<Vec<_>>(),
-    })
-}
-
 /// Esegue le binding di una voce di menù **sul runtime dell'aereo**: le voci
 /// dell'G91 scrivono `sim/G91/menu/command`, che è quello che i suoi script
 /// ascoltano (nessuna scorciatoia, C74).
@@ -2668,6 +2415,7 @@ fn api_menu_invoke(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
     let label = item.label.clone();
     let bindings = item.bindings.clone();
     let mut outcomes = Vec::new();
+    let mut outcome_kinds: Vec<fg_assets::commands::Outcome> = Vec::new();
     // Il runtime Nasal non è `Send`: si costruisce qui, nel thread della
     // richiesta, e si riparte dagli override già accumulati (C74).
     let mut tree = aircraft_tree(cache);
@@ -2700,6 +2448,7 @@ fn api_menu_invoke(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
             None => fg_assets::commands::execute(binding, &mut tree, None),
         };
         outcomes.push(format!("{:?}", outcome));
+        outcome_kinds.push(outcome);
     }
     // Le proprietà toccate dai comandi restano nel runtime: si riportano in cache
     // così la pagina (e il renderer, via --props-file) le vedono.
@@ -2735,6 +2484,12 @@ fn api_menu_invoke(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
             cache.overrides.insert(p, value.as_string().to_string());
         }
     }
+    let ac_dir = sh
+        .aircraft_named(&aircraft)
+        .map(|a| a.dir)
+        .unwrap_or_default();
+    let catalog = dialogs::DialogCatalog::scan(&sh.fgdata, &ac_dir);
+    let actions = dialogs::actions_from_outcomes(&outcome_kinds, &catalog, None);
     sh.log_line(&format!("menù: {label} → {}", outcomes.join(", ")));
     Ok(json!({
         "ok": true,
@@ -2743,6 +2498,9 @@ fn api_menu_invoke(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
         // Dialoghi che l'aereo ha chiesto di aprire: la UI li rende con
         // /api/dialog?path=… (C74).
         "dialogs": dialogs,
+        "dialog_show": actions.show,
+        "dialog_toggle": actions.toggle,
+        "dialog_close": actions.close,
         // Diagnostica della regia dell'aereo (catena menù → timer → dialogo)
         "state": {
             "menuActive": cache.entries.get("/sim/G91/menu/menuActive").map(|(_, v)| v),
@@ -2755,18 +2513,6 @@ fn api_menu_invoke(sh: &Arc<Shared>, body: &[u8]) -> Result<Value> {
             .unwrap_or_default(),
         "overrides": cache.overrides.len(),
     }))
-}
-
-/// Risolve un percorso FG (`Aircraft/<nome>/Dialogs/x.xml`) nella cartella
-/// dell'aereo, e ritorna anche il percorso reale.
-fn resolve_aircraft_file(dir: &std::path::Path, fg_path: &str) -> Option<std::path::PathBuf> {
-    let normalized = fg_path.replace('\\', "/");
-    let tail = normalized
-        .strip_prefix("Aircraft/")
-        .and_then(|rest| rest.split_once('/').map(|(_, tail)| tail.to_string()))
-        .unwrap_or_else(|| normalized.trim_start_matches('/').to_string());
-    let candidate = dir.join(tail);
-    candidate.is_file().then_some(candidate)
 }
 
 /// Un dialogo dell'aereo (o di sistema) in JSON, con i valori correnti delle
@@ -2786,14 +2532,41 @@ fn api_dialog(sh: &Arc<Shared>, query: &str) -> Result<Value> {
     let ac = sh
         .aircraft_named(&aircraft)
         .with_context(|| format!("aereo sconosciuto: {aircraft}"))?;
-    let file = resolve_aircraft_file(&ac.dir, &path)
-        .or_else(|| {
-            let p = std::path::Path::new(&path);
-            p.is_file().then(|| p.to_path_buf())
-        })
+    let catalog = dialogs::DialogCatalog::scan(&sh.fgdata, &ac.dir);
+    let file = catalog
+        .resolve(&sh.fgdata, &ac.dir, &path)
         .with_context(|| format!("dialogo non trovato: {path}"))?;
     let xml = std::fs::read_to_string(&file)?;
-    let tree = aircraft_tree(cache);
+    let mut tree = aircraft_tree(cache);
+    let first = fg_assets::dialog::Dialog::parse(&xml, Some(&tree));
+    // FG runs `<nasal><open>` when the dialog opens (c172p fills its variant
+    // flags there). The page asks for it with `open=1`; refreshes pass `open=0`
+    // so the script does not reset what the user just clicked.
+    let run_open = query_param(query, "open").map(|v| v != "0").unwrap_or(true);
+    if run_open
+        && let Some(script) = first.open_script.clone()
+        && let Some(set_file) = fg_assets::nasal_host::find_set_file(&ac.dir)
+        && let Some(mut rt) =
+            fg_assets::nasal_host::NasalRuntime::with_set_file(&set_file, vec![ac.dir.clone()])
+    {
+        rt.attach_navdata(sh.navdata());
+        rt.run_aircraft_scripts(&set_file);
+        for (p, value) in tree.flatten() {
+            rt.prop_map()
+                .insert(p, fg_assets::prop_bridge::to_map_value(&value));
+        }
+        rt.run_source(&script, "dialog-open");
+        for _ in 0..5 {
+            rt.pump(0.1);
+        }
+        tree = rt.tree_clone();
+        for (p, value) in tree.flatten() {
+            cache.entries.insert(
+                p,
+                (value.type_name().to_string(), value.as_string().to_string()),
+            );
+        }
+    }
     let dialog = fg_assets::dialog::Dialog::parse(&xml, Some(&tree));
     Ok(json!({
         "path": file.display().to_string(),
@@ -2802,42 +2575,8 @@ fn api_dialog(sh: &Arc<Shared>, query: &str) -> Result<Value> {
         "layout": dialog.layout,
         "width": dialog.width,
         "modal": dialog.modal,
-        "widgets": widgets_json(&dialog.children),
+        "widgets": dialogs::widgets_json(&dialog.children, &tree),
     }))
-}
-
-fn widgets_json(widgets: &[fg_assets::dialog::Widget]) -> Value {
-    Value::Array(
-        widgets
-            .iter()
-            .map(|w| {
-                json!({
-                    "id": w.id,
-                    "kind": w.kind,
-                    "label": w.label,
-                    "property": w.property,
-                    "value": w.value,
-                    "live": w.live,
-                    "format": w.format,
-                    "min": w.min,
-                    "max": w.max,
-                    "step": w.step,
-                    "key": w.key,
-                    "row": w.row,
-                    "col": w.col,
-                    "layout": w.layout,
-                    "pref_width": w.pref_width,
-                    "halign": w.halign,
-                    "options": w.options,
-                    "bindings": w.bindings.iter().map(|b| json!({
-                        "command": b.command,
-                        "args": b.args,
-                    })).collect::<Vec<_>>(),
-                    "widgets": widgets_json(&w.children),
-                })
-            })
-            .collect(),
-    )
 }
 
 /// Esegue le binding di un widget di dialogo (un bottone, una checkbox) sul
@@ -2883,7 +2622,10 @@ fn api_dialog_action(
     let ac = sh
         .aircraft_named(aircraft)
         .with_context(|| format!("aereo sconosciuto: {aircraft}"))?;
-    let file = resolve_aircraft_file(&ac.dir, path).with_context(|| format!("dialogo: {path}"))?;
+    let catalog = dialogs::DialogCatalog::scan(&sh.fgdata, &ac.dir);
+    let file = catalog
+        .resolve(&sh.fgdata, &ac.dir, path)
+        .with_context(|| format!("dialogo: {path}"))?;
     let xml = std::fs::read_to_string(&file)?;
     let mut tree = aircraft_tree(cache);
     for (p, value) in &cache.overrides {
@@ -2911,12 +2653,14 @@ fn api_dialog_action(
         }
     }
     let mut outcomes = Vec::new();
+    let mut outcome_kinds = Vec::new();
     for binding in &bindings {
         let outcome = match runtime.as_mut() {
             Some(rt) => fg_assets::commands::execute_with_runtime(binding, rt),
             None => fg_assets::commands::execute(binding, &mut tree, None),
         };
         outcomes.push(format!("{outcome:?}"));
+        outcome_kinds.push(outcome);
     }
     if let Some(rt) = runtime.as_mut() {
         tree = rt.tree_clone();
@@ -2965,12 +2709,16 @@ fn api_dialog_action(
             live.push(answer);
         }
     }
+    let actions = dialogs::actions_from_outcomes(&outcome_kinds, &catalog, Some(&dialog.name));
     sh.log_line(&format!("dialogo: {label} → {}", outcomes.join(", ")));
     Ok(json!({
         "ok": true,
         "label": label,
         "outcomes": outcomes,
         "dialogs": dialogs,
+        "dialog_show": actions.show,
+        "dialog_toggle": actions.toggle,
+        "dialog_close": actions.close,
         "live": live,
         "overrides": cache.overrides.len(),
     }))

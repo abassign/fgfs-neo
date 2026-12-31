@@ -106,6 +106,11 @@ pub struct Config {
     /// The nodes FG's controls→FCS glue reads, declared in the copied model so
     /// they exist before JSBSim sets its outputs up (`glue::sources`).
     pub glue_inputs: Vec<String>,
+    /// FG aliases under `/fdm/jsbsim/…` as `(source, target)` relative names:
+    /// the aircraft's -set.xml aliases one node onto another (`h-b_mac` →
+    /// `h_b-mac-ft`), and a stand-alone JSBSim does not know FG aliases. A copy
+    /// is added to the generated `renderer-glue` system.
+    pub glue_aliases: Vec<(String, String)>,
     /// UDP port for the `FGNetFDM` stream.
     pub fdm_port: u16,
     /// TCP port of JSBSim's `set`/`get` input socket.
@@ -185,7 +190,11 @@ pub(super) fn init_xml(initial: &Initial) -> String {
     // real ground elevation, `altitude_m` already *is* the reference point and
     // the ground comes from the scenery.
     let (cg_alt_m, terrain_alt_m) = match initial.terrain_alt_m {
-        Some(ground) => (initial.altitude_m, ground),
+        // Parked on a known runway surface: JSBSim positions the **CG**, so it
+        // has to sit `rest_height_m` above the terrain, never at the nominal
+        // `--at` reference (which is the aircraft reference point / preset, and
+        // may be metres off the plane the wheels touch).
+        Some(ground) => (ground + initial.rest_height_m, ground),
         None => (
             initial.altitude_m + initial.rest_height_m,
             initial.altitude_m,

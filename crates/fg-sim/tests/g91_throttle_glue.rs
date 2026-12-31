@@ -109,6 +109,7 @@ fn the_g91_autopilot_reaches_the_throttle_node() {
         initial: Initial::parked(47.258_834_77, 11.330_978_76, 584.5, 80.0),
         seed,
         glue_inputs: fg_sim::jsbsim::glue::sources(1),
+        glue_aliases: Vec::new(),
         fdm_port: 5610,
         ctrl_port: 5611,
         rate_hz: 256,
