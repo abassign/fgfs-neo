@@ -114,6 +114,10 @@ impl Jsbsim {
             .arg(format!("--aircraft={}", cfg.aircraft_name))
             .arg(format!("--initfile={}", root.join("init.xml").display()))
             .arg("--realtime")
+            // Suspend after RunIC(): the aircraft's systems have placed the
+            // gear, and `ground_start` can set the CG on its wheels before the
+            // first integrated step runs (C248).
+            .arg("--suspend")
             .arg("--nohighlight")
             .arg(format!("--simulation-rate={}", cfg.integration_hz))
             .current_dir(&root)
@@ -224,7 +228,7 @@ impl Jsbsim {
         }
 
         let (ctrl_tx, ctrl_rx) = channel();
-        Ok(Self {
+        let mut fdm = Self {
             child,
             udp,
             ctrl,
@@ -233,7 +237,47 @@ impl Jsbsim {
             ctrl_tx,
             streams,
             root,
-        })
+        };
+        // The FDM starts suspended (see `--suspend`): park a ground start on
+        // its wheels, then release the pause for every start (also airborne).
+        if cfg.initial.speed_kt.is_none() {
+            fdm.park_on_wheels()?;
+        }
+        fdm.set("simulation/pause", 0.0)?;
+        Ok(fdm)
+    }
+
+    /// Park a ground start on the wheels: at this point `RunIC()` has run the
+    /// aircraft's own systems once, so `gear/unit[i]/z-position` holds the real
+    /// (possibly animated) gear geometry. The visual model's bounds are not the
+    /// FDM gear geometry (G91: 5.41 ft vs 4.85 ft below the CG): starting at the
+    /// visual height drops the aircraft onto its nose gear and, with the CG near
+    /// the mains, can tip it onto the tail skid. Place the CG at the lowest
+    /// wheel's uncompressed height instead; the CG and the aircraft data are
+    /// untouched (the C99 model edit was undone).
+    fn park_on_wheels(&mut self) -> anyhow::Result<()> {
+        let Some(cg_z) = self.get("inertia/cg-z-in")? else {
+            return Ok(());
+        };
+        let mut lowest = f64::INFINITY;
+        for i in 0..=16u32 {
+            let property = format!("gear/unit[{i}]/z-position");
+            let Some(z) = self.get(&property)? else {
+                break;
+            };
+            let below_ft = (cg_z - z) / 12.0;
+            if below_ft.is_finite() && below_ft > 0.1 {
+                lowest = lowest.min(below_ft);
+            }
+        }
+        if lowest.is_finite() {
+            let rest_ft = lowest - 0.05;
+            self.set("position/h-agl-ft", rest_ft)?;
+            log::info!(
+                "FDM: partenza a terra su ruote: CG a {rest_ft:.2} ft AGL (ruota più bassa a {lowest:.2} ft dal CG)"
+            );
+        }
+        Ok(())
     }
 
     /// Handle used to queue control inputs (safe to send from any thread).

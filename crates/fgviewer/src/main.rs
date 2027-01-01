@@ -30,10 +30,13 @@ mod declarations;
 mod ephemeris;
 mod fdm_paths;
 mod geod_args;
+mod ground_follow;
 mod grounding;
 mod hud;
+mod instrument_feed;
 mod instruments;
 mod interact;
+mod key_commands;
 mod keymap;
 mod livery_live;
 mod livery_tree;
@@ -2211,6 +2214,7 @@ fn main() -> anyhow::Result<()> {
                 // pubblica lo stesso nodo (C159).
                 fdm_commands: fdm_commands.clone(),
                 fdm_roots: decl.roots.clone(),
+                fdm_written: decl.written.clone(),
                 route: route.take(),
                 props: props_tree,
                 view: aircraft_view.clone(),

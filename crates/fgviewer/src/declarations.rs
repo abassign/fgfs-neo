@@ -40,6 +40,9 @@ pub struct Declarations {
     /// them, but its systems read them (MiG-15bis `fcs/flap-torn`). Created in
     /// the tree only when absent, so the aircraft defaults are never overwritten.
     pub outputs: Vec<String>,
+    /// Absolute FG-side paths the model's own systems write (`<output>/path</output>`):
+    /// the renderer's instrument outputs must not be fed back over them (C249).
+    pub written: Vec<String>,
 }
 
 /// Read the declarations of the aircraft's JSBSim model. Never starts anything.
@@ -66,6 +69,7 @@ pub fn scan(
         .into_iter()
         .collect();
     let outputs = fg_sim::jsbsim::output_properties(&model, &systems);
+    let written = fg_sim::jsbsim::written_paths(&model, &systems);
     let engines = fg_sim::jsbsim::engine_count(&model, &systems);
     let roots = fg_sim::jsbsim::referenced_paths(&model, &systems);
     if !roots.is_empty() {
@@ -94,6 +98,7 @@ pub fn scan(
         engines,
         roots,
         outputs,
+        written,
     }
 }
 

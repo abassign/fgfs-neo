@@ -62,9 +62,11 @@ mod stream;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use compat::ground::{TERRAIN_ELEVATION_FT, terrain_elevation_ft, terrain_elevation_moved};
 pub use config::{Config, Initial, classes_path_for, paths_path_for};
 pub use discovery::{
     declared_properties, engine_count, model_xml_for, output_properties, referenced_paths,
+    written_paths,
 };
 pub use mirror::{
     ENGINE_MIRROR, engine_mirror_seeds, engine_mirror_target, engine_mirror_value,

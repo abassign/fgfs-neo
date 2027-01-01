@@ -226,6 +226,8 @@ pub struct WindowScene {
     /// (`setprop("/fdm/jsbsim/…")`): sono comandi, e viaggiano anche quando
     /// l'FDM le pubblica (C159).
     pub fdm_commands: Vec<String>,
+    /// Absolute FG-side paths the FDM's own systems write (C249).
+    pub fdm_written: Vec<String>,
     /// Regia Nasal dell'aereo (timer + listener), se non c'è FG.
     pub nasal: Option<fg_assets::nasal_host::NasalRuntime>,
     /// Live Canvas surfaces (C215): aircraft data root and the placements whose
@@ -439,6 +441,7 @@ pub fn run(
         contact_offset: 0.0,
         ground_logged: false,
         pending_click: start.click_at,
+        ground_follow: crate::ground_follow::GroundFollow::new(),
         route_input: None,
         route_mirror: None,
         gps: fg_route::Gps::default(),
@@ -458,6 +461,8 @@ pub fn run(
         pending_screenshot: false,
         canvas_live,
         livery_live,
+        instrument_feed: crate::instrument_feed::InstrumentFeed::new(),
+        key_commands: crate::key_commands::KeyCommands::new(),
         ufo_keys: Vec::new(),
         ufo_last: Instant::now(),
     };
@@ -568,6 +573,8 @@ struct App {
     contact_offset: f32,
     /// First frame: the terrain under the camera is logged once (C120).
     ground_logged: bool,
+    /// The stand-alone FDM's ground follows the drawn runway (JS-11).
+    ground_follow: crate::ground_follow::GroundFollow,
     /// Last `/autopilot/route-manager/input` value seen (FG reacts to a change).
     route_input: Option<String>,
     /// Signature of the plan the mirror was published from (legs, current leg,
@@ -586,6 +593,10 @@ struct App {
     canvas_live: crate::canvas_live::CanvasLive,
     /// Live livery switch (C216).
     livery_live: crate::livery_live::LiveryLive,
+    /// FG-side instrument outputs forwarded to the FDM's own systems (C249).
+    instrument_feed: crate::instrument_feed::InstrumentFeed,
+    /// `P`/`G` keyboard flight commands (C249).
+    key_commands: crate::key_commands::KeyCommands,
 }
 
 impl App {
@@ -915,9 +926,19 @@ impl App {
             self.session_start.elapsed().as_secs_f64(),
             lon,
         );
-        for (path, value) in self.instruments.update(&scene.props, clock_sec, dt as f64) {
+        let instrument_values = self.instruments.update(&scene.props, clock_sec, dt as f64);
+        for &(path, value) in &instrument_values {
             scene.props.set(path, fg_props::PropValue::Float(value));
         }
+        // The aircraft's own JSBSim systems read these FG-side instrument nodes
+        // (`AVU-8-B` CAS/Mach, `AAU-37A` altitude): in FG they share one tree,
+        // here they have to be copied into the FDM process (C249).
+        self.instrument_feed.feed(
+            &instrument_values,
+            &scene.fdm_roots,
+            &scene.fdm_written,
+            scene.live.as_ref().and_then(|l| l.commands.as_ref()),
+        );
         if self.frames == 2 && self.instruments.unpowered() {
             log::info!(
                 "strumenti: nessuna alimentazione (né /systems/vacuum/suction-inhg né i bus \
@@ -1654,6 +1675,16 @@ impl App {
                 },
                 None => None,
             };
+        }
+        // The stand-alone FDM's ground follows the drawn runway (JS-11).
+        if scene.replay.is_none() {
+            self.ground_follow.update(
+                scene.ground.as_ref(),
+                live.origin_ecef,
+                st.lat_deg,
+                st.lon_deg,
+                live.commands.as_ref(),
+            );
         }
         // lo snapshot è autorevole: si riversa nell'albero che le animazioni
         // leggono (una sola sorgente). Va fatto **prima** della luce: il sole
@@ -2735,7 +2766,31 @@ impl ApplicationHandler for App {
             {
                 self.reset_view();
             }
-            // `Q` chiude il visualizzatore.
+            // `P` = pausa/riprendi (FG's default keyboard `P`), `G` = carrello
+            // giù/su (FG's default keyboard `G`).
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && !self.ctrl
+                    && letter_key(&event.logical_key) == Some('p') =>
+            {
+                let (_, status) = self.key_commands.toggle_pause(
+                    &mut self.scene,
+                    &mut self.session_start,
+                    &mut self.last_snapshot,
+                );
+                self.status = status.to_string();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && !self.ctrl
+                    && letter_key(&event.logical_key) == Some('g') =>
+            {
+                let status = self
+                    .key_commands
+                    .toggle_gear(&mut self.scene, &mut self.control);
+                self.status = status.to_string();
+            }
+            // `Q` chiude il visualizzatore.            // `Q` chiude il visualizzatore.
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
                     && letter_key(&event.logical_key) == Some('q') =>
@@ -2797,6 +2852,12 @@ impl ApplicationHandler for App {
         let dt = self
             .last_snapshot
             .map_or(0.0, |t| t.elapsed().as_secs_f32());
+        if self.key_commands.paused() {
+            if let Some(s) = &self.state {
+                s.window.request_redraw();
+            }
+            return;
+        }
         self.poll_fg();
         self.sync_ufo_model();
         self.pump_route();

@@ -112,6 +112,90 @@ legacy:
 Verifica: `scripts/lights-check.sh` (14 luci accese, pannello a 34), render
 notturno con `external-landig-light-sx`/taxi accesi (fascio sulla pista).
 
+**Tasti P/G e indicatore di velocità (C249)** — segnalato: *"manca il comando
+pause con la P ed il comando che apre o chiude il carrello con il tasto G, poi
+l'indicatore della velocità non funziona non so il motivo è uno strumento tutto
+JSBSim come logica"*. Tre cose distinte:
+- `fgviewer/src/key_commands.rs` (nuovo, meccanismo): `P` toggla
+  `/sim/freeze/master` e `simulation/pause` (e congela l'orologio del viewer);
+  `G` toggla `/controls/gear/gear-down` e invia `gear/gear-cmd-norm` +
+  `/controls/gear/gear-down` al FDM, come il pulsante X52 del carrello;
+  `window.rs` collega i due tasti in `window_event` e nel loop salta il
+  poll/pump quando `P` ha messo in pausa; `main.rs` registra il modulo.
+- **Indicatore di velocità**: il quadrante visibile è il Kollsman AVU-8-B
+  nuovo (`Kollsman AVU-8-B.xml`), il cui ago legge
+  `fdm/jsbsim/systems/gauges/pneumatic/AVU-8-B/CAS-to-gauge-deg`, calcolato
+  dal sistema JSBSim `Systems/AVU-8-B.xml` da
+  `/instrumentation/airspeed-indicator/indicated-speed-kt` e `indicated-mach`.
+  Nel processo JSBSim quei nodi erano rimasti a 0 (seed) perché gli output
+  degli strumenti FG (`instruments.rs`) vivevano solo nell'albero del viewer:
+  ora `fgviewer/src/instrument_feed.rs` (nuovo) copia nel FDM, con
+  `Command::Script`, i valori degli strumenti che il modello legge
+  (`Declarations::roots`), saltando quelli che il modello stesso scrive
+  (`Declarations::written`, nuovo `fg_sim::jsbsim::written_paths()`: il
+  `setting-inhg` dell'altimetro del G91 viene dal suo pomello); `instruments.rs`
+  pubblica anche `indicated-mach` (da `/fdm/jsbsim/velocities/mach` o
+  `/velocities/mach`), `fdm_paths.rs` mette `velocities/mach` nel flusso.
+- **Alias che avvelenavano i target**: `G91-R1B-common.xml` ha
+  `<float n="3" alias="/position/altitude-ft"> 0 </float>`: `Tree::flatten` e
+  `sync_from_tree` copiavano il testo stantio del nodo alias e, passando per
+  `Tree::set` (che segue l'alias), riscrivevano `/position/altitude-ft` a 0 a
+  ogni frame. Ora `flatten` e `sync_from_tree` saltano i nodi con alias.
+Verificato live: G91 a terra, `AVU-8-B/CAS-to-gauge-deg` = 0.0037 (segue
+`indicated-speed-kt` = 0.0039, prima era 0), `/position/altitude-ft` = 1917.8 e
+non più 0; `P`/`G` compilati e testati; test workspace, clippy `-D warnings`,
+`check-size`/`check-layers` puliti; release ricompilato.
+
+**Manovrabilità del G91: il CG dell'aereo era stato alterato (C248)** — segnalato:
+*"noto che la manovrabilità dell'aereo è estremamente limitata non ricordo che il
+G91 nella versione di FGFS avesse tali problemi"*. Causa trovata confrontando
+`G91-R1B_HD` con la copia usata da FlightGear (`G91-R1B_HD-backup`, stesso
+`vfgs.log`): l'unica differenza di dinamica è il CG modificato da C99 in
+`Systems/G91-mass-balance.xml` (209 → 198 in; CG totale a pieno carico 201.4 in
+contro 209.2 in, cioè ~8 in = 14% MAC più statico). Con quel CG il G91 a 250 kt
+si ferma a ~6-7° di alpha a pieno cabra (contro ~11° con il dato originale) e a
+mezzo comando la curva non lineare del FCS dà ~1.5° di equilibratore: da qui la
+sensazione di comandi quasi assenti. La modifica C99 era un workaround per il
+sedere a terra all'avvio (a CG 209 l'aereo partiva ~0.2 m troppo in alto,
+rimbalzava sul carrello anteriore e si appoggiava sullo skid di coda, 15.6°).
+Ripristinato il file dell'aereo dal backup (CG 209, nessuna modifica al modello);
+la partenza a terra ora è gestita nel FDM: `fg-sim/src/jsbsim/process.rs`
+avvia JSBSim con `--suspend`, dopo `RunIC()` legge `inertia/cg-z-in` e
+`gear/unit[i]/z-position` (geometria reale del carrello, già posizionata dal
+sistema dell'aereo), mette il CG all'altezza della ruota più bassa meno 0.05 ft
+via `position/h-agl-ft` e toglie il pause. Il CG e i dati dell'aereo non si
+toccano. Verificato: G91 LOWI 08 parte e si assesta in ~1.5 s a 2.90° con tutti
+e tre i carrelli a terra (`WOW` 1, skid di coda 0, AGL 4.76 ft); `--fdm-seconds`
+funziona; test `fg-sim`/`fgviewer`, clippy `-D warnings`, `check-size`/
+`check-layers` puliti; release ricompilato. Nota: il file
+`G91-R1B_HD/Systems/G91-mass-balance.xml` è stato riportato al contenuto
+originale (era l'unico file di dinâmica modificato da C99; le altre modifiche
+guardate da `/sim/rendering/fgfs-neo` restano).
+
+**Il terreno del FDM segue la pista disegnata (C247)** — segnalato: *"durante il
+decollo l'aereo non segue l'effettivo andamento della pista ed affonda dentro di
+essa se questa sale"*. Causa: in JSBSim standalone il ground callback di default
+è una sfera con **una sola** `mTerrainElevation` costante
+(`FGGroundCallback.cpp`), mentre FlightGear aggiorna il suolo sotto l'aereo dalla
+ground cache dello scenario a ogni movimento (`FGInterface::_update_ground_elev_at_pos`,
+`flight.cxx`). Su una pista in pendenza l'aereo restava alla quota della soglia
+e affondava nella superficie disegnata che sale. `FGPropagate::bind` espone
+quella quota come proprietà scrivibile `position/terrain-elevation-asl-ft`
+(piedi ASL, `FGPropagate.cpp`). Nuovo `fg-sim/src/jsbsim/compat/ground.rs`
+(JS-11: nome proprietà, conversione metri→piedi, dead band 0.05 ft, test
+`terrain_elevation_is_sent_in_feet_when_it_moves`), riesportato da `jsbsim`;
+nuovo `fgviewer/src/ground_follow.rs` (campiona `Ground::geod_height` sotto
+l'aereo vivo e invia la proprietà solo quando si muove e solo se c'è il canale
+comandi — un mirror FlightGear ha già la sua ground cache);
+`fgviewer/src/window.rs` **3220 → 3229** (campo `ground_follow` + chiamata in
+`poll_fg`, baseline alzata), `main.rs` invariato; `docs/compat-ledger.md` JS-11.
+Verificato live sul G91 a LOWI 26 (575.66 m = 1888.6 ft): spostando l'aereo al
+centro pista (580.02 m = 1902.7 ft) parte la nuova quota, JSBSim riporta
+`position/terrain-elevation-asl-ft = 1902.7` e `position/h-sl-ft = 1907.5`
+(CG 1.46 m sopra il nuovo suolo), senza affondare. Limite dichiarato: la
+*normale* del suolo resta radiale (callback JSBSim), quindi segue la quota ma
+non l'assetto della pendenza (LOWI ≈ 0.3%).
+
 **Vista UFO non sovrascrive più le viste dell'aereo (C246)** — con la spunta
 *vista UFO* attiva (`--ufo` + `--aircraft`, la memoria del launcher la teneva
 accesa) il renderer sostituiva `/sim/view[n]` con le due viste integrate
@@ -520,6 +604,9 @@ give 4.7788 ft). The visual gear puts the tyres 1.095 m (mains) and 1.135 m
 
 Workaround in place: the live path aligns the model to the FDM contact (tyres at
 0.00 m from `alt - agl`, `contact_offset` ≈ -0.06 m).
+The CG edit (209 → 198 in in `Systems/G91-mass-balance.xml`) was a workaround
+here but changed the flight model; it was reverted in C248 and the ground start
+now parks the CG on the lowest wheel from JSBSim's gear properties.
 
 To do: find where the contact height comes from in `FGLGear`/`FGInitialCondition`
 (`Ts2b * (vXYZn - vXYZcg)`, `GetContactPoint`) so the data can describe it and
@@ -2755,12 +2842,13 @@ term alone (~0.3) kept the reticle visible, which is what "it was there
 before" was.
 
 - `assets/overlay/patches.txt`: third rule for `SFOM_83A_01.nas`, one line:
-  when the lamp is on floor `whiteLight_sun` at **0.25**
-  (`… ; if (whiteLight_sun < 0.25) whiteLight_sun = 0.25;`). No aircraft file
+  when the lamp is on floor `whiteLight_sun` at **0.55**
+  (`… ; if (whiteLight_sun < 0.55) whiteLight_sun = 0.55;`). No aircraft file
   edited. With the engine running at night the value is 0.557 (unchanged);
-  day + weak battery becomes 0.25 instead of negative, so the reticle stays
-  visible; at alpha 0.15 in daylight the cross is already 2939 px of change
-  (max 86/255), at 0.25 it is clearer.
+  day + weak battery becomes 0.55 instead of negative, so the reticle stays
+  clearly visible; the first floor of 0.25 (30 Dec) was still nearly invisible
+  in daylight with a half-charged bus (0.7 → 0.176 before the floor) against
+  the sky and the sun glare.
 
 Verified with the real script in the Nasal host: light on + battery factor 0.2
 + day chrome-light → `alpha = 0.25`, collimator `(1, 0.5, 0)`, `isLightActive

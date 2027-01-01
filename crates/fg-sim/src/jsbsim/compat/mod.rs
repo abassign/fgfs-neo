@@ -14,7 +14,9 @@
 //! | JS-02 | [`rewrite`] | the model can be given streams without dropping its own `<output>` |
 //! | JS-03 | [`unrunnable`] | JS-01 is gone and the diagnosis is one cheap check |
 //! | JS-10 | [`nofpe`] | in-process physics (ADR 0002) or JSBSim stops enabling FP traps in `main()` |
+//! | JS-11 | [`ground`] | in-process physics with FlightGear's ground callback (ADR 0002) |
 
+pub(super) mod ground;
 pub(super) mod learn;
 pub(crate) mod nofpe;
 pub(super) mod rewrite;

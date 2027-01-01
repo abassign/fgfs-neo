@@ -35,6 +35,11 @@ fn aliases_forward_get_and_set() {
     assert_eq!(t.get("/alias/level"), Some(PropValue::Float(0.5)));
     t.set("/alias/level", PropValue::Float(0.75));
     assert_eq!(t.get("/real/level"), Some(PropValue::Float(0.75)));
+    // The alias node's own XML text is not a value: flatten exposes only the
+    // target, or overlaying the map rewrites the target with stale text.
+    let flat = t.flatten();
+    assert_eq!(flat.get("/real/level"), Some(&PropValue::Float(0.75)));
+    assert!(!flat.contains_key("/alias/level"));
 }
 
 #[test]

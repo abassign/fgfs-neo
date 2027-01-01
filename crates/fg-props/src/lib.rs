@@ -641,6 +641,12 @@ impl Tree {
     pub fn flatten(&self) -> HashMap<String, PropValue> {
         let mut out = HashMap::new();
         for id in 1..self.nodes.len() as NodeId {
+            // An alias is a reference to another node, not a value of its own:
+            // its text (`<float n="3" alias="/position/altitude-ft"> 0 </float>`)
+            // is stale XML data and must not overwrite the target (C248).
+            if self.node(id).alias.is_some() {
+                continue;
+            }
             if let Some(v) = &self.node(id).value {
                 out.insert(self.path_of(id), v.clone());
             }

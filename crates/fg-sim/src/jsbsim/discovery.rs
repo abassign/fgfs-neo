@@ -438,6 +438,48 @@ pub fn engine_count(model_xml: &Path, systems_dirs: &[PathBuf]) -> usize {
 ///
 /// Only absolute references in **element text** and `value=` are collected: the
 /// model's own relative names are its own `/fdm/jsbsim` subtree.
+/// Absolute FG-side properties the model's own systems **write**
+/// (`<output>/path</output>` text in a system). They are inputs from FG's point
+/// of view and outputs from JSBSim's: the renderer must not feed them back (the
+/// G91 altimeter writes `/instrumentation/altimeter/setting-inhg` from its own
+/// knob, C249).
+pub fn written_paths(model_xml: &Path, systems_dirs: &[PathBuf]) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let mut pending: Vec<(PathBuf, usize)> = vec![(model_xml.to_path_buf(), 0)];
+    let mut seen: Vec<PathBuf> = Vec::new();
+    while let Some((file, depth)) = pending.pop() {
+        if seen.contains(&file) || depth > MAX_SYSTEM_DEPTH {
+            continue;
+        }
+        seen.push(file.clone());
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(doc) = roxmltree::Document::parse(&text) else {
+            continue;
+        };
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            if node.has_tag_name("output")
+                && let Some(text) = node.text()
+            {
+                let path = text.trim();
+                if path.starts_with('/') && !path.contains(' ') {
+                    out.insert(path.trim_end_matches('/').to_string());
+                }
+            }
+            if node.has_tag_name("system")
+                && let Some(name) = node.attribute("file")
+                && depth < MAX_SYSTEM_DEPTH
+                && let Some(path) = find_system(name, &file, systems_dirs)
+            {
+                pending.push((path, depth + 1));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 pub fn referenced_paths(model_xml: &Path, systems_dirs: &[PathBuf]) -> Vec<String> {
     let mut pending: Vec<(PathBuf, usize)> = vec![(model_xml.to_path_buf(), 0)];
     let mut seen: Vec<PathBuf> = Vec::new();

@@ -98,6 +98,11 @@ pub fn live_paths(
             paths.push(path);
         }
     }
+    // Mach: JSBSim computes it (`velocities/mach`), FG publishes it and the
+    // aircraft's ASI Mach needle / autopilot read it.
+    if !paths.iter().any(|p| p == "velocities/mach") {
+        paths.push("velocities/mach".to_string());
+    }
     // The engine mirror (C155): the values FG copies onto
     // `/engines/engine[i]/…` come from these JSBSim properties, so they have
     // to travel in the stream (and therefore be classified).

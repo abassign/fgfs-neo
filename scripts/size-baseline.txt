@@ -3,7 +3,7 @@
 crates/fg-assets/src/ac3d.rs 839
 crates/fg-assets/src/anim.rs 2521
 crates/fg-assets/src/live.rs 1288
-crates/fg-assets/src/nasal_host.rs 2806
+crates/fg-assets/src/nasal_host.rs 2809
 crates/fg-launcher/src/main.rs 4207
 crates/fg-nasal/src/builtins.rs 897
 crates/fg-nasal/src/interp.rs 1599
@@ -12,5 +12,5 @@ crates/fg-nasal/src/value.rs 752
 crates/fg-props/src/lib.rs 831
 crates/fg-render/src/lib.rs 2954
 crates/fgviewer/src/interact.rs 1214
-crates/fgviewer/src/main.rs 3452
-crates/fgviewer/src/window.rs 3220
+crates/fgviewer/src/main.rs 3454
+crates/fgviewer/src/window.rs 3277

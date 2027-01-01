@@ -152,6 +152,15 @@ impl Instruments {
         let pitch = num("/orientation/pitch-deg");
         let roll = num("/orientation/roll-deg");
         let vcas = num("/velocities/vc-kts");
+        // JSBSim's own `velocities/mach` is published under `/fdm/jsbsim/…` in
+        // the stand-alone bridge; FG's mirror also has that spelling. Fall back
+        // to the FG-side node for a tree that only carries that one.
+        let fdm_mach = tree.get_number("/fdm/jsbsim/velocities/mach", f64::NAN);
+        let mach = if fdm_mach.is_finite() {
+            fdm_mach
+        } else {
+            num("/velocities/mach")
+        };
         let climb = num("/velocities/vertical-speed-fps");
         // `AttitudeIndicator::update`: responsiveness = spin^6, so a gyro that is
         // not up to speed shows less than the real attitude, and none when caged.
@@ -202,6 +211,8 @@ impl Instruments {
                 "/instrumentation/airspeed-indicator/indicated-speed-kt",
                 vcas,
             ),
+            // The G91's AVU-8-B Mach needle (JSBSim system) reads this node.
+            ("/instrumentation/airspeed-indicator/indicated-mach", mach),
             ("/instrumentation/airspeed-indicator/serviceable", 1.0),
             (
                 "/instrumentation/vertical-speed-indicator/indicated-speed-fpm",
@@ -240,6 +251,7 @@ mod tests {
             ("/orientation/pitch-deg", 5.0),
             ("/orientation/roll-deg", -3.0),
             ("/velocities/vc-kts", 120.0),
+            ("/velocities/mach", 0.19),
             ("/velocities/vertical-speed-fps", 10.0),
             ("/systems/electric/bus[0]/V", 28.0),
         ])
@@ -352,6 +364,10 @@ mod tests {
                 "/instrumentation/airspeed-indicator/indicated-speed-kt"
             ),
             120.0
+        );
+        assert_eq!(
+            get(&props, "/instrumentation/airspeed-indicator/indicated-mach"),
+            0.19
         );
         assert_eq!(
             get(

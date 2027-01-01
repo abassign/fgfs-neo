@@ -22,14 +22,17 @@
 # The rule names `view[0]` explicitly and skips the trim (C215).
 G91-R1B_HD|Models/Parts/Canopy/Gauges/SFOM_83A/SFOM_83A_01.nas|xOffset0 = string.trim(props.globals.getNode("sim/view/config/x-offset-m",1).getValue());|xOffset0 = props.globals.getNode("/sim/view[0]/config/x-offset-m",1).getValue();
 G91-R1B_HD|Models/Parts/Canopy/Gauges/SFOM_83A/SFOM_83A_01.nas|yOffset0 = string.trim(props.globals.getNode("sim/view/config/y-offset-m",1).getValue());|yOffset0 = props.globals.getNode("/sim/view[0]/config/y-offset-m",1).getValue();
-# With the collimator lamp switched on and only battery power (bus[1] ~14 V ->
-# tension factor 0.2) in daylight, the script computes `whiteLight_sun =
-# lightIntesity - ambient*0.9` negative: the material `<transparency>` clips
-# it to 0 and the reticle glass disappears **exactly when the lamp is turned
-# on** (C217). Floor the alpha while the lamp is on so the emissive reticle
-# stays visible; with the engine running (bus ~28 V) the result is unchanged
-# at night and only slightly more opaque in daylight.
-G91-R1B_HD|Models/Parts/Canopy/Gauges/SFOM_83A/SFOM_83A_01.nas|whiteLight_sun = lightIntesity - whiteLight_sun * 0.9;|whiteLight_sun = lightIntesity - whiteLight_sun * 0.9; if (whiteLight_sun < 0.25) whiteLight_sun = 0.25;
+# With the collimator lamp switched on and battery-only power in daylight, the
+# script computes `whiteLight_sun = lightIntesity - ambient*0.9`: it goes
+# negative at weak bus (the material `<transparency>` clips it to 0 and the
+# glass and its emissive cross disappear **exactly when the lamp is turned
+# on**), and with a half-charged battery (bus[1] factor 0.7) it lands at
+# 0.176, which is still nearly invisible against the daylight sky and sun
+# glare (C217). Floor the alpha while the lamp is on at 0.55 — the same opacity
+# the script itself gives at night with the engine running — so the emissive
+# orange reticle stays clearly readable in daylight too; night + full bus is
+# unchanged (0.5567).
+G91-R1B_HD|Models/Parts/Canopy/Gauges/SFOM_83A/SFOM_83A_01.nas|whiteLight_sun = lightIntesity - whiteLight_sun * 0.9;|whiteLight_sun = lightIntesity - whiteLight_sun * 0.9; if (whiteLight_sun < 0.55) whiteLight_sun = 0.55;
 #
 # The G91 engine start used to be patched here. It reads
 # `fdm/jsbsim/propulsion/engine[0]/n1|n2`, and `JSBSim --catalog` (and

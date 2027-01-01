@@ -2344,6 +2344,9 @@ impl NasalRuntime {
             {
                 continue;
             }
+            if node.alias.is_some() {
+                continue;
+            }
             if let Some(value) = node.value.clone() {
                 pairs.push((path, value));
             }

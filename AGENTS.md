@@ -106,16 +106,22 @@ Conseguenze pratiche, obbligatorie:
 
 ## Workflow AI
 
-1. Leggi `README.md`, `docs/adr/` (in particolare 0004) e il punto F corrente di
-   `docs/renderer-2026.md`. Prima di toccare un file, leggi la sua intestazione
-   e `docs/compat-ledger.md`: se il comportamento che vuoi cambiare è un
-   workaround censito, la condizione di rimozione è scritta lì.
+1. Leggi `README.md`, `docs/adr/` (in particolare 0004), il punto F corrente di
+   `docs/renderer-2026.md` e **`docs/troubleshooting.md`**: cerca il sintomo fra
+   le problematiche già incontrate prima di indagare da capo. Prima di toccare
+   un file, leggi la sua intestazione e `docs/compat-ledger.md`: se il
+   comportamento che vuoi cambiare è un workaround censito, la condizione di
+   rimozione è scritta lì.
 2. Scrivi prima il criterio di accettazione (test, screenshot, numero).
 3. Implementa la modifica più piccola che lo soddisfa.
 4. `cargo fmt`, `clippy`, `test`, `scripts/smoke.sh`.
 5. Confronta lo screenshot con `assets/reference/` e aggiorna il riferimento
    **solo** se il cambiamento è voluto.
 6. Documenta in `README.md`/`docs/` e, se è una decisione, in `docs/adr/`.
+   **Ogni problema risolto va annotato in `docs/troubleshooting.md`** (sintomo,
+   causa misurata, file/proprietà, verifica, trappole) e le voci esistenti vanno
+   aggiornate se il comportamento cambia: è la memoria condivisa per accelerare
+   la diagnosi successiva.
 7. Niente refactor non richiesti, niente dipendenze in più senza motivo.
 
 ## Comandi
